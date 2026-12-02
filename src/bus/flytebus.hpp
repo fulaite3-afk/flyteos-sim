@@ -19,6 +19,7 @@
  */
 
 #include "../../include/flyteos_types.hpp"
+#include "../../include/flyteos_types_v2.hpp"
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -213,6 +214,15 @@ struct MsgAttitudeEstimate {
     f32 pitch_rate = 0;
     f32 yaw_rate   = 0;
     f32 altitude_m = 0;
+    // ── v2.0 扩展字段 ──
+    f32 gyro_bias_x  = 0;       // 陀螺偏差 X (rad/s)
+    f32 gyro_bias_y  = 0;       // 陀螺偏差 Y (rad/s)
+    f32 gyro_bias_z  = 0;       // 陀螺偏差 Z (rad/s)
+    f32 accel_bias_x = 0;       // 加速度计偏差 X (m/s²)
+    f32 accel_bias_y = 0;       // 加速度计偏差 Y (m/s²)
+    f32 confidence_att = 0;     // 姿态置信度 0~1
+    f32 confidence_pos = 0;     // 位置置信度 0~1
+    f32 confidence_vel = 0;     // 速度置信度 0~1
     TimeUs ts = 0;
 };
 
@@ -224,6 +234,9 @@ struct MsgPositionEstimate {
     f32 vn_ms   = 0;
     f32 ve_ms   = 0;
     f32 vd_ms   = 0;
+    // ── v2.0 扩展字段 ──
+    f32 pos_sigma_m  = 0;       // 位置标准差 (m)
+    f32 vel_sigma_ms = 0;       // 速度标准差 (m/s)
     TimeUs ts = 0;
 };
 
@@ -305,6 +318,66 @@ struct MsgRcInput {
     bool land    = false;
     bool emergency = false;
     TimeUs ts = 0;
+};
+
+// ════════════════════════════════════════════════════════════════
+//  v2.0 新增消息类型（浮力协同控制 + 安全 + 故障）
+// ════════════════════════════════════════════════════════════════
+
+/// 浮力规划指令（浮力管理器 → 浮力控制器）
+struct MsgBuoyancyPlan {
+    f32              target_bw_min = 0.0f;  // 目标B/W下限
+    f32              target_bw_max = 1.0f;  // 目标B/W上限
+    BuoyancyStrategy strategy      = BuoyancyStrategy::NORMAL;
+    FlightPhase      phase         = FlightPhase::GROUND;
+    TimeUs           ts            = 0;
+};
+
+/// 浮力控制指令（浮力控制器 → 执行器混控）
+struct MsgBuoyancyCmd {
+    f32 target_buoyancy_n      = 0.0f;   // 目标浮力 (N)
+    f32 thrust_allocation_pct  = 0.0f;   // 推力分配比例 (0~1)
+    f32 vent_rate_limit        = 1.0f;   // 放气速率限制 (0~1)
+    f32 pump_rate_limit        = 1.0f;   // 充气速率限制 (0~1)
+    TimeUs ts = 0;
+};
+
+/// 浮力执行器状态（执行器驱动 → 总线反馈）
+struct MsgBuoyancyActuator {
+    f32 vent_open           = 0.0f;  // 放气阀实际开度 (0~1)
+    f32 pump_01             = 0.0f;  // 压气机实际状态 (0~1)
+    f32 actual_buoyancy_n   = 0.0f;  // 实际浮力 (N)
+    TimeUs ts = 0;
+};
+
+/// 故障报告（故障检测器 → 总线广播）
+struct MsgFaultReport {
+    FaultLevel   fault_level   = FaultLevel::NONE;
+    FaultDomain  fault_domain  = FaultDomain::SENSOR;
+    u32          fault_code    = 0;
+    std::string  description;
+    TimeUs       ts = 0;
+};
+
+/// 紧急着陆指令（安全管理器 → 导航/浮力/飞控）
+struct MsgEmergencyLanding {
+    u8  strategy            = 0;          // LandingStrategy 枚举值
+    f32 target_descent_rate_ms = 2.0f;    // 目标下降速率 (m/s)
+    f32 target_buoyancy_n   = 0.0f;       // 目标浮力 (N)
+    bool motors_off         = false;       // 是否关闭电机
+    TimeUs ts = 0;
+};
+
+/// 导航状态（导航器 → 总线广播）
+struct MsgNavState {
+    NavPhase state             = NavPhase::IDLE;
+    f32      heading_rad       = 0.0f;    // 航向角 (rad)
+    f32      ground_speed_ms   = 0.0f;    // 地速 (m/s)
+    f32      wind_heading_rad  = 0.0f;    // 风向 (rad)
+    f32      wind_speed_ms     = 0.0f;    // 风速 (m/s)
+    bool     climbing          = false;
+    bool     descending        = false;
+    TimeUs   ts = 0;
 };
 
 } // namespace FlyteOS::Bus

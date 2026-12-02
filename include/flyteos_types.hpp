@@ -167,6 +167,57 @@ enum class FlightState : u8 {
 const char* flightStateStr(FlightState s);
 
 // ════════════════════════════════════════════════════════════════
+//  v2.0 新增枚举类型
+// ════════════════════════════════════════════════════════════════
+
+/// 飞行阶段（浮力协同控制上下文）
+enum class FlightPhase : u8 {
+    GROUND     = 0,
+    CLIMBING   = 1,
+    CRUISING   = 2,
+    DESCENDING = 3,
+    HOVERING   = 4,
+    LANDING    = 5,
+    EMERGENCY  = 6,
+};
+
+/// 浮力控制策略等级
+enum class BuoyancyStrategy : u8 {
+    CONSERVATIVE = 0,
+    NORMAL       = 1,
+    AGGRESSIVE   = 2,
+};
+
+/// 故障等级
+enum class FaultLevel : u8 {
+    NONE     = 0,
+    WARNING  = 1,
+    DEGRADED = 2,
+    CRITICAL = 3,
+    FATAL    = 4,
+};
+
+/// 故障域
+enum class FaultDomain : u8 {
+    SENSOR    = 0,
+    CONTROL   = 1,
+    COMM      = 2,
+    POWER     = 3,
+    STRUCTURE = 4,
+};
+
+/// 导航状态（从 Navigation::NavState 提升至全局命名空间，避免循环引用）
+enum class NavPhase : u8 {
+    IDLE,
+    NAVIGATING,
+    LOITERING,
+    APPROACHING,
+    RTH,
+    COMPLETED,
+    ABORTED,
+};
+
+// ════════════════════════════════════════════════════════════════
 //  飞控命令
 // ════════════════════════════════════════════════════════════════
 

@@ -6,6 +6,7 @@
 #include "../../include/flyteos_types.hpp"
 #include "../attitude/attitude_estimator.hpp"
 #include "../power/helium_buoyancy.hpp"
+#include "../bus/flytebus.hpp"
 
 namespace FlyteOS::Control {
 

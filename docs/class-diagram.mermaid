@@ -1,0 +1,195 @@
+classDiagram
+    %% ===== 数据模型 =====
+    class User {
+        +UUID id
+        +string email
+        +string passwordHash
+        +string displayName
+        +Role role
+        +Region dataRegion
+        +UserStatus status
+        +boolean emailVerified
+        +Date createdAt
+        +Date updatedAt
+        +Date deletedAt
+    }
+
+    class Comment {
+        +UUID id
+        +UUID userId
+        +string targetType
+        +UUID targetId
+        +string content
+        +CommentStatus status
+        +boolean sensitiveHit
+        +string ipEncrypted
+        +Date createdAt
+    }
+
+    class AuditLog {
+        +bigint id
+        +UUID actorId
+        +string actorRole
+        +string action
+        +string resource
+        +UUID resourceId
+        +string ip
+        +string userAgent
+        +Result result
+        +string detailHash
+        +Date createdAt
+    }
+
+    class CookieConsent {
+        +UUID id
+        +string subjectId
+        +boolean necessary
+        +boolean analytics
+        +boolean marketing
+        +string policyVersion
+        +ConsentAction action
+        +Date createdAt
+        +Date updatedAt
+    }
+
+    %% ===== 服务类 =====
+    class AuthService {
+        -CryptoService crypto
+        -AuditService audit
+        +register(email, password, region) User
+        +login(email, password) TokenPair
+        +logout(tokenId) void
+        +verifyToken(token) User
+        +lockoutCheck(email) boolean
+    }
+
+    class CryptoService {
+        -KMSClient kms
+        +hashPassword(password) string
+        +verifyPassword(password, hash) boolean
+        +encryptField(plain) string
+        +decryptField(cipher) string
+        +generateDEK() bytes
+    }
+
+    class AuditService {
+        -AuditLogRepo repo
+        +record(action, actor, resource, result) AuditLog
+        -computeChainHash(prevHash, detail) string
+        +query(filters) AuditLog[]
+    }
+
+    class ConsentService {
+        -CookieConsentRepo repo
+        +record(subject, categories, version, action) CookieConsent
+        +withdraw(subject, category) CookieConsent
+        +check(subject, category) boolean
+    }
+
+    class CommentService {
+        -ModerationService moderation
+        -AuditService audit
+        +create(userId, content, target) Comment
+        +list(target, page) Comment[]
+        +review(commentId, decision) Comment
+    }
+
+    class ModerationService {
+        +checkSensitive(content) boolean
+        +checkSpam(content, ip) boolean
+        +sanitizeHtml(content) string
+    }
+
+    class DsrService {
+        -AuditService audit
+        -UserRepo users
+        +exportData(userId) object
+        +deleteAccount(userId) void
+        +rectify(userId, patch) User
+        +restrict(userId) void
+        +purgeAfterGrace() void
+    }
+
+    class FeedbackService {
+        -Mailer mailer
+        +submit(payload, user) Ticket
+        +notify(ticket) void
+    }
+
+    class Mailer {
+        +sendVerification(email, token) void
+        +sendNotification(to, template, data) void
+    }
+
+    class KMSClient {
+        +encrypt(DEK) bytes
+        +decrypt(cipherDEK) bytes
+        +rotateCMK() void
+    }
+
+    %% ===== 仓储 =====
+    class UserRepo {
+        +findById(id) User
+        +findByEmail(email) User
+        +save(user) User
+        +softDelete(id) void
+        +hardDeleteExpired() void
+    }
+    class AuditLogRepo {
+        +append(log) AuditLog
+        +lastHash() string
+        +query(filters) AuditLog[]
+    }
+    class CookieConsentRepo {
+        +upsert(consent) CookieConsent
+        +findBySubject(subject) CookieConsent
+    }
+
+    %% ===== 关系 =====
+    User "1" --> "*" Comment : 发表
+    User "1" --> "1" CookieConsent : 同意记录
+    User "1" --> "*" AuditLog : 操作留痕
+
+    AuthService --> CryptoService : 使用
+    AuthService --> AuditService : 记录登录
+    AuthService --> UserRepo : 读写
+    CryptoService --> KMSClient : 信封加密
+    AuditService --> AuditLogRepo : 追加
+    ConsentService --> CookieConsentRepo : 读写
+    CommentService --> ModerationService : 审核
+    CommentService --> AuditService : 记录
+    DsrService --> AuditService : 记录敏感操作
+    DsrService --> UserRepo : 读写
+    FeedbackService --> Mailer : 通知
+
+    enum Role {
+        anonymous
+        registered_user
+        moderator
+        admin
+        service_account
+    }
+    enum Region {
+        cn
+        overseas
+    }
+    enum UserStatus {
+        active
+        restricted
+        deleted
+    }
+    enum CommentStatus {
+        pending
+        approved
+        rejected
+    }
+    enum Result {
+        success
+        failure
+    }
+    enum ConsentAction {
+        accept
+        reject
+        custom
+        withdraw
+    }

@@ -1,0 +1,132 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户(浏览器)
+    participant CDN as EdgeOne(CDN/WAF/DDoS)
+    participant CLB as 七层CLB
+    participant API as Fastify API
+    participant MW as 中间件(Auth/CSRF/限流)
+    participant SVC as 业务服务
+    participant KMS as 腾讯云KMS
+    participant DB as 区域化DB(CN/Overseas)
+    participant AUD as 审计日志库(WORM)
+    participant Mail as 邮件服务
+
+    %% ===== 初始化/安全基线 =====
+    Note over CDN,CLB: 边缘安全基线：TLS1.3终止 + WAF(OWASP Top10) + DDoS清洗 + 速率限制120/min
+
+    %% ===== 注册 =====
+    rect rgb(232,245,233)
+    Note over U,DB: 场景A：用户注册 (F-05)
+    U->>CDN: POST /api/auth/register (email,password,region)
+    CDN->>CDN: WAF规则校验 + 限流(10/min/IP)
+    CDN->>CLB: 转发(HTTPS)
+    CLB->>API: 请求
+    API->>MW: zod参数校验 + CSRF Token校验 + Origin校验
+    MW-->>API: 通过
+    API->>SVC: AuthService.register()
+    SVC->>SVC: 密码强度校验
+    SVC->>KMS: 申请DEK加密邮箱
+    KMS-->>SVC: 加密后DEK
+    SVC->>SVC: CryptoService.hashPassword() = Argon2id
+    SVC->>DB: INSERT users (data_region按IP判定, password_hash, 加密email)
+    DB-->>SVC: 成功
+    SVC->>AUD: AuditService.record(register, success, 链式hash)
+    SVC->>Mail: 发送邮箱验证邮件
+    SVC-->>API: User
+    API-->>U: {code:0, data, message} 注册成功
+    end
+
+    %% ===== 登录 =====
+    rect rgb(227,242,253)
+    Note over U,AUD: 场景B：登录 (F-05, S-07)
+    U->>CDN: POST /api/auth/login
+    CDN->>CLB: WAF + 限流
+    CLB->>API: 请求
+    API->>MW: 失败锁定检查(5次锁15分钟) + CSRF校验
+    API->>SVC: AuthService.login()
+    SVC->>DB: findByEmail()
+    DB-->>SVC: user(password_hash)
+    SVC->>KMS: decryptField(email) 核对
+    SVC->>SVC: verifyPassword(Argon2id)
+    SVC->>SVC: 签发TokenPair(Access15min + Refresh HttpOnly)
+    SVC->>AUD: record(login, success, ip/ua, 链式hash)
+    SVC-->>API: TokenPair
+    API-->>U: Set-Cookie(Refresh) + Access Token
+    end
+
+    %% ===== 发表评论 =====
+    rect rgb(243,229,245)
+    Note over U,AUD: 场景C：发表评论 (F-06, S-05)
+    U->>CDN: POST /api/comments (content, target) + Bearer Token
+    CDN->>CLB: WAF(含XSS特征) + 限流
+    CLB->>API: 请求
+    API->>MW: JWT鉴权(role=registered_user) + CSRF + Origin校验
+    MW-->>API: 通过
+    API->>SVC: CommentService.create()
+    SVC->>SVC: ModerationService.checkSensitive()/checkSpam()/sanitizeHtml(DOMPurify)
+    SVC->>SVC: 敏感命中→status=pending 否则 approved
+    SVC->>DB: INSERT comments (ip加密)
+    SVC->>AUD: record(comment_create, result, 链式hash)
+    SVC-->>API: Comment
+    API-->>U: {code:0, data}
+    end
+
+    %% ===== 数据导出 (GDPR/PIPL) =====
+    rect rgb(255,243,224)
+    Note over U,AUD: 场景D：数据导出/可携带权 (C-05/C-06)
+    U->>CDN: GET /api/me/data-export + Bearer Token
+    CDN->>CLB: 转发
+    CLB->>API: 请求
+    API->>MW: JWT鉴权(本人) + 限流
+    API->>SVC: DsrService.exportData(userId)
+    SVC->>DB: 查询用户全部关联数据(仅本人)
+    DB-->>SVC: 数据集
+    SVC->>KMS: decryptField(敏感字段)
+    KMS-->>SVC: 明文(仅用于导出)
+    SVC->>AUD: record(data_export, success, 链式hash)
+    SVC-->>API: JSON归档
+    API-->>U: 下载数据归档
+    end
+
+    %% ===== 数据删除/注销 =====
+    rect rgb(255,235,238)
+    Note over U,AUD: 场景E：注销/删除 (C-05/C-06)
+    U->>CDN: DELETE /api/me + Bearer Token + CSRF
+    CDN->>CLB: 转发
+    CLB->>API: 请求
+    API->>MW: JWT鉴权(本人) + CSRF + 二次确认
+    API->>SVC: DsrService.deleteAccount(userId)
+    SVC->>DB: UPDATE users SET status=deleted, deleted_at=now (软删)
+    SVC->>DB: 级联标记关联评论为删除
+    SVC->>AUD: record(data_delete, success, 链式hash)
+    SVC-->>API: 成功(30天后硬删)
+    API-->>U: {code:0, message:账号将在30天后注销}
+    Note over SVC,DB: 定时任务 DsrService.purgeAfterGrace() 硬删到期数据
+    end
+
+    %% ===== Cookie 同意 =====
+    rect rgb(240,240,240)
+    Note over U,DB: 场景F：Cookie同意记录 (C-08)
+    U->>CDN: 首访 → Cookie Banner(接受/拒绝/自定义)
+    U->>CDN: POST /api/consent (categories, policyVersion)
+    CDN->>CLB: 转发
+    CLB->>API: 请求
+    API->>SVC: ConsentService.record()
+    SVC->>DB: UPSERT cookie_consent
+    SVC-->>API: 成功
+    API-->>U: 按同意类别门控加载统计/营销脚本
+    Note over U: 页脚「Cookie设置」可随时 withdraw
+    end
+
+    %% ===== 反馈 =====
+    rect rgb(232,245,252)
+    Note over U,Mail: 场景G：反馈 (F-08)
+    U->>CDN: POST /api/feedback (content, contact)
+    CDN->>CLB: WAF + 限流
+    CLB->>API: 请求
+    API->>SVC: FeedbackService.submit()
+    SVC->>SVC: 生成工单(状态:待受理)
+    SVC->>Mail: notify() 通知运营(72h内确认受理 SLA)
+    SVC-->>API: Ticket
+    API-->>U: {code:0, data:工单号}
+    end

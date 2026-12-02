@@ -26,6 +26,11 @@ enum class NavState : u8 {
     ABORTED
 };
 
+// NavState 与全局 NavPhase 值一一对应，提供转换便利
+static inline NavPhase toNavPhase(NavState s) {
+    return static_cast<NavPhase>(static_cast<u8>(s));
+}
+
 class WaypointNavigator {
 public:
     struct Config {

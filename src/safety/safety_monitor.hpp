@@ -64,4 +64,9 @@ private:
     std::vector<GeofencePoint> geofence_;
 };
 
+// ── v2.0 兼容说明 ──
+// FlyteSafe 是 v2.0 的安全门面类，聚合5层故障检测+氦气泄漏+应急降落
+// SafetyMonitor 仍可使用，但新代码应使用 FlyteSafe
+// 参考: flyte_safe.hpp
+
 } // namespace FlyteOS::Safety

@@ -120,8 +120,8 @@ ActuatorOutput AttitudeController::update(
 }
 
 void AttitudeController::mixActuators(
-    f32 roll, f32 pitch, f32 yaw, f32 thrust, f32 /*dynamic_bw*/,
-    f32 /*gas_buoyancy_n*/,
+    f32 roll, f32 pitch, f32 yaw, f32 thrust, f32 dynamic_bw,
+    f32 gas_buoyancy_n,
     ActuatorOutput& out)
 {
     // ── 4轴电机混控（X型四旋翼）──
@@ -133,11 +133,22 @@ void AttitudeController::mixActuators(
     out.thrust_n = thrust * 60.0f;  // 最大推力60N
 
     // ── 第5轴：浮力控制输出 ──
-    // vent_open 和 pump_01 由SITL管理器中的GasCell直接控制
-    // 此处仅记录浮力指令用于日志
-    out.vent_open = 0;    // 由BuoyancyOptimizer设置
-    out.pump_01   = 0;    // 由BuoyancyOptimizer设置
-    out.buoyancy_cmd_n = 0;  // 浮力指令值
+    // 从 FlyteBus 订阅 BuoyancyExecutor 发布的 MsgBuoyancyActuator
+    auto buoy_sub = Bus::FlyteBus::subscribe<Bus::MsgBuoyancyActuator>();
+    if (buoy_sub.has()) {
+        const auto* buoy_act = buoy_sub.get();
+        out.vent_open       = buoy_act->vent_open;
+        out.pump_01         = buoy_act->pump_01;
+        out.buoyancy_cmd_n  = buoy_act->actual_buoyancy_n;
+    } else {
+        // 无浮力执行器数据时，使用默认值
+        out.vent_open       = 0.0f;
+        out.pump_01         = 0.0f;
+        out.buoyancy_cmd_n  = gas_buoyancy_n;
+    }
+
+    // 记录动态B/W比供日志使用
+    (void)dynamic_bw;
 }
 
 void AttitudeController::reset() {

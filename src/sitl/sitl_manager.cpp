@@ -1,15 +1,21 @@
 /**
  * @file sitl_manager.cpp
- * @brief SITL仿真管理器实现 —— FlyteOS闭环仿真核心
+ * @brief SITL仿真管理器 v2.0 实现 —— FlyteOS闭环仿真核心
+ * @company 武汉福莱特航空科技有限公司
+ * @version 2.0.0
  *
  * 数据流：
  *   RC输入 → FlyteBus(MsgRcInput)
  *   传感器注入 → FlyteBus(MsgImuRaw, MsgGpsRaw, MsgBaro)
- *   姿态估计 ← FlyteBus(MsgImuRaw, MsgGpsRaw)  → FlyteBus(MsgAttitudeEstimate)
- *   浮力控制 → FlyteBus(MsgGasCellState)
+ *   EKF估计 ← FlyteBus(MsgImuRaw, MsgGpsRaw, MsgBaro) → FlyteBus(MsgAttitudeEstimate, MsgPositionEstimate)
+ *   浮力规划(1Hz) → FlyteBus(MsgBuoyancyPlan)
+ *   浮力优化(10Hz) ← FlyteBus(MsgBuoyancyPlan) → FlyteBus(MsgBuoyancyCmd)
+ *   浮力执行(50Hz) ← FlyteBus(MsgBuoyancyCmd) → FlyteBus(MsgBuoyancyActuator) → GasCell
+ *   气囊更新(50Hz) → FlyteBus(MsgGasCellState)
  *   飞控三环 ← FlyteBus(MsgAttitudeEstimate, MsgGasCellState) → FlyteBus(MsgActuatorOutput)
  *   物理推进 ← FlyteBus(MsgActuatorOutput, MsgGasCellState) → 更新physics_
- *   安全检查 ← FlyteBus(MsgFlightState, MsgAttitudeEstimate)
+ *   安全检查(10Hz) ← buildDetectorContext → FlyteBus(MsgFaultReport)
+ *   导航(10Hz) → FlyteBus(MsgNavState)
  */
 
 #include "sitl_manager.hpp"
@@ -34,17 +40,20 @@ Error SITLManager::init() {
 
     // 3. 初始化气囊
     gas_cell_ = Power::GasCell(cfg_.gas_cell_cfg);
-    gas_cell_.initialize(0.95, cfg_.aircraft_mass_kg);  // 初始浮力比0.95
+    gas_cell_.initialize(0.95, cfg_.aircraft_mass_kg);
 
-    // 4. 初始化姿态估计
-    attitude_.reset();
+    // 4. 初始化EKF
+    ekf_.reset();
 
     // 5. 重置飞控
     pos_ctrl_.reset();
     vel_ctrl_.reset();
     att_ctrl_.reset();
 
-    // 6. 发布初始状态
+    // 6. 重置浮力控制器
+    executor_.reset();
+
+    // 7. 发布初始状态
     Bus::FlyteBus::publish<Bus::MsgFlightState>(
         Bus::MsgFlightState{FlightState::DISARMED, now_us()}
     );
@@ -56,18 +65,23 @@ Error SITLManager::init() {
             now_us()
         }
     );
+    Bus::FlyteBus::publish<Bus::MsgBattery>(
+        Bus::MsgBattery{22.2f, 0.0f, 100.0f, now_us()}
+    );
 
     sim_time_s_ = 0;
     step_count_ = 0;
+    last_att_cmd_ = AttitudeCmd{};
     running_ = true;
 
-    printf("[SITL] Initialized: mass=%.1fkg, gas_cell=%.0fm³, B/W=0.95\n",
+    printf("[SITL v2.0] Initialized: mass=%.1fkg, gas_cell=%.0fm³, B/W=0.95\n"
+           "  EKF+Planner+Optimizer+Executor+FlyteSafe enabled\n",
            cfg_.aircraft_mass_kg, cfg_.gas_cell_cfg.max_volume_m3);
     return Error::ok();
 }
 
 // ════════════════════════════════════════════════════════════════
-//  主步进
+//  主步进 —— 分层调度
 // ════════════════════════════════════════════════════════════════
 
 Error SITLManager::step() {
@@ -80,32 +94,57 @@ Error SITLManager::step() {
     sim_time_s_ += dt;
 
     // 1. 环境更新（50Hz）
-    if (step_count_ % 8 == 0) {
+    if (step_count_ % ENV_DIV == 0) {
         updateEnvironment();
     }
 
     // 2. 传感器注入（400Hz）
     injectSensors();
 
-    // 3. 姿态估计（200Hz）
-    if (step_count_ % 2 == 0) {
-        runAttitudeEstimation();
+    // 3. EKF 姿态估计（200Hz）
+    if (step_count_ % EKF_DIV == 0) {
+        runEstimation();
     }
 
-    // 4. 浮力控制（50Hz）
-    if (step_count_ % 8 == 0) {
-        runBuoyancyControl();
+    // 4. 气囊物理更新（50Hz）
+    if (step_count_ % POS_CTRL_DIV == 0) {
+        runGasCellUpdate();
     }
 
-    // 5. 飞行控制（400Hz）
-    runFlightControl();
+    // 5. 位置控制（50Hz）
+    if (step_count_ % POS_CTRL_DIV == 0) {
+        runPositionControl();
+    }
 
-    // 6. 物理推进
+    // 6. 浮力执行器（50Hz）
+    if (step_count_ % POS_CTRL_DIV == 0) {
+        runBuoyancyExecutor();
+    }
+
+    // 7. 姿态控制（400Hz）
+    runAttitudeControl();
+
+    // 8. 物理推进（400Hz）
     applyForces(dt);
 
-    // 7. 安全检查（10Hz）
-    if (step_count_ % 40 == 0) {
+    // 9. 浮力优化器（10Hz）
+    if (step_count_ % OPTIMIZER_DIV == 0) {
+        runBuoyancyOptimizer();
+    }
+
+    // 10. 安全检查（10Hz）
+    if (step_count_ % OPTIMIZER_DIV == 0) {
         runSafetyCheck();
+    }
+
+    // 11. 导航（10Hz）
+    if (step_count_ % OPTIMIZER_DIV == 0) {
+        runNavigation();
+    }
+
+    // 12. 浮力规划器（1Hz）
+    if (step_count_ % PLANNER_DIV == 0) {
+        runBuoyancyPlanner();
     }
 
     return Error::ok();
@@ -118,13 +157,12 @@ Error SITLManager::step() {
 Bus::MsgImuRaw SITLManager::generateIMU() {
     Bus::MsgImuRaw imu;
 
-    // 角速度（从姿态变化率推导，简化模型）
-    // 在真实仿真中应从物理引擎角动量推导
-    imu.gyro[0] = 0;  // roll rate
-    imu.gyro[1] = 0;  // pitch rate
-    imu.gyro[2] = 0;  // yaw rate
+    // 角速度（简化模型）
+    imu.gyro[0] = 0;
+    imu.gyro[1] = 0;
+    imu.gyro[2] = 0;
 
-    // 线加速度（从推力+浮力-重力推导）
+    // 线加速度
     f32 g = 9.81f;
     f32 thrust_n = 0;
     auto sub_act = Bus::FlyteBus::subscribe<Bus::MsgActuatorOutput>();
@@ -141,17 +179,14 @@ Bus::MsgImuRaw SITLManager::generateIMU() {
     f32 weight_n = cfg_.aircraft_mass_kg * g;
     f32 net_vertical_n = thrust_n + static_cast<f32>(buoyancy_n) - weight_n;
 
-    // 机体坐标系加速度（简化：假设小角度）
-    imu.accel[0] = 0;  // 前向
-    imu.accel[1] = 0;  // 右向
-    imu.accel[2] = -net_vertical_n / cfg_.aircraft_mass_kg;  // 垂直
+    imu.accel[0] = 0;
+    imu.accel[1] = 0;
+    imu.accel[2] = -net_vertical_n / cfg_.aircraft_mass_kg;
 
-    // 磁力计
     imu.mag[0] = 20.0f;
     imu.mag[1] = 0.0f;
     imu.mag[2] = -40.0f;
 
-    // 噪声
     addNoise(imu.gyro, 3, cfg_.gyro_noise_rads);
     addNoise(imu.accel, 3, cfg_.accel_noise_ms2);
 
@@ -162,7 +197,6 @@ Bus::MsgImuRaw SITLManager::generateIMU() {
 Bus::MsgGpsRaw SITLManager::generateGPS() {
     Bus::MsgGpsRaw gps;
 
-    // NED → 经纬度（参考点已脱敏）
     f64 ref_lat = 28.0;
     f64 ref_lon = 112.0;
     gps.lat = ref_lat + physics_.pos_n / 111320.0;
@@ -174,7 +208,7 @@ Bus::MsgGpsRaw SITLManager::generateGPS() {
     gps.vel_ned[2] = physics_.vel_d;
 
     gps.hdop = 0.8f + (rand() % 100) / 100.0f * 0.4f;
-    gps.fix = 5;  // RTK Fixed
+    gps.fix = 5;
     gps.ts = now_us();
     return gps;
 }
@@ -204,76 +238,115 @@ void SITLManager::addNoise(f32* data, int count, f32 sigma) {
 }
 
 // ════════════════════════════════════════════════════════════════
-//  姿态估计
+//  EKF 估计 (200Hz)
 // ════════════════════════════════════════════════════════════════
 
-void SITLManager::runAttitudeEstimation() {
-    auto sub_imu = Bus::FlyteBus::subscribe<Bus::MsgImuRaw>();
-    auto sub_gps = Bus::FlyteBus::subscribe<Bus::MsgGpsRaw>();
+void SITLManager::runEstimation() {
+    auto sub_imu  = Bus::FlyteBus::subscribe<Bus::MsgImuRaw>();
+    auto sub_gps  = Bus::FlyteBus::subscribe<Bus::MsgGpsRaw>();
+    auto sub_baro = Bus::FlyteBus::subscribe<Bus::MsgBaro>();
 
     if (!sub_imu.has()) return;
-
     const auto& imu = *sub_imu.get();
 
-    // 转换为AttitudeEstimator的输入格式
-    Attitude::AttitudeEstimator::IMURaw imu_raw;
-    imu_raw.gyro[0] = imu.gyro[0];
-    imu_raw.gyro[1] = imu.gyro[1];
-    imu_raw.gyro[2] = imu.gyro[2];
-    imu_raw.accel[0] = imu.accel[0];
-    imu_raw.accel[1] = imu.accel[1];
-    imu_raw.accel[2] = imu.accel[2];
-    imu_raw.mag[0] = imu.mag[0];
-    imu_raw.mag[1] = imu.mag[1];
-    imu_raw.mag[2] = imu.mag[2];
-    imu_raw.ts = imu.ts;
+    IMURawData imu_data;
+    imu_data.gyro[0]  = imu.gyro[0];
+    imu_data.gyro[1]  = imu.gyro[1];
+    imu_data.gyro[2]  = imu.gyro[2];
+    imu_data.accel[0] = imu.accel[0];
+    imu_data.accel[1] = imu.accel[1];
+    imu_data.accel[2] = imu.accel[2];
+    imu_data.mag[0]   = imu.mag[0];
+    imu_data.mag[1]   = imu.mag[1];
+    imu_data.mag[2]   = imu.mag[2];
+    imu_data.ts       = imu.ts;
 
-    Attitude::AttitudeEstimator::GPSRaw gps_raw = {};
-    if (sub_gps.has()) {
+    Estimation::FlyteEKF::Estimate est;
+
+    if (sub_gps.has() && sub_gps.get()->fix > 0) {
         const auto& gps = *sub_gps.get();
-        gps_raw.lat = gps.lat;
-        gps_raw.lon = gps.lon;
-        gps_raw.alt = gps.alt_msl;
-        gps_raw.vel_ned[0] = gps.vel_ned[0];
-        gps_raw.vel_ned[1] = gps.vel_ned[1];
-        gps_raw.vel_ned[2] = gps.vel_ned[2];
-        gps_raw.fix = gps.fix;
-        gps_raw.ts = gps.ts;
+        GPSRawData gps_data;
+        gps_data.lat        = gps.lat;
+        gps_data.lon        = gps.lon;
+        gps_data.alt        = gps.alt_msl;
+        gps_data.vel_ned[0] = gps.vel_ned[0];
+        gps_data.vel_ned[1] = gps.vel_ned[1];
+        gps_data.vel_ned[2] = gps.vel_ned[2];
+        gps_data.hdop       = gps.hdop;
+        gps_data.fix        = gps.fix;
+        gps_data.ts         = gps.ts;
+        est = ekf_.updateWithGPS(imu_data, gps_data);
+    } else {
+        est = ekf_.update(imu_data);
     }
 
-    // 更新姿态估计（使用updateWithGPS融合GPS数据）
-    Attitude::AttitudeEstimator::Estimate est;
-    if (sub_gps.has() && gps_raw.fix > 0) {
-        est = attitude_.updateWithGPS(imu_raw, gps_raw);
-    } else {
-        est = attitude_.update(imu_raw);
+    if (sub_baro.has()) {
+        est = ekf_.updateBaro(*sub_baro.get());
     }
+
+    // 发布姿态估计
     Bus::FlyteBus::publish<Bus::MsgAttitudeEstimate>(
         Bus::MsgAttitudeEstimate{
             est.euler_rad.x, est.euler_rad.y, est.euler_rad.z,
-            0, 0, 0,  // 角速率（简化）
-            -physics_.pos_d,
-            now_us()
+            0, 0, 0,  // roll/pitch/yaw rate（EKF不直接输出）
+            est.altitude_m,
+            est.gyro_bias.x, est.gyro_bias.y, est.gyro_bias.z,
+            est.accel_bias_x, est.accel_bias_y,
+            est.confidence_att, est.confidence_pos, est.confidence_vel,
+            est.ts
         }
     );
+
+    // 发布位置估计
     Bus::FlyteBus::publish<Bus::MsgPositionEstimate>(
         Bus::MsgPositionEstimate{
-            physics_.pos_n, physics_.pos_e, physics_.pos_d,
-            physics_.vel_n, physics_.vel_e, physics_.vel_d,
-            now_us()
+            est.position_ned.x, est.position_ned.y, est.position_ned.z,
+            est.velocity_ned.x, est.velocity_ned.y, est.velocity_ned.z,
+            0, 0,
+            est.ts
         }
     );
 }
 
 // ════════════════════════════════════════════════════════════════
-//  飞行控制
+//  位置控制 (50Hz)
 // ════════════════════════════════════════════════════════════════
 
-void SITLManager::runFlightControl() {
+void SITLManager::runPositionControl() {
+    if (!fsm_.isFlying()) return;
+
+    auto sub_pos = Bus::FlyteBus::subscribe<Bus::MsgPositionEstimate>();
+
+    NEDPosition target;
+    NEDPosition current;
+    NEDVelocity vel;
+
+    if (sub_pos.has()) {
+        current.north = sub_pos.get()->north_m;
+        current.east  = sub_pos.get()->east_m;
+        current.down  = sub_pos.get()->down_m;
+        target = current;  // 悬停模式
+        vel.vn = sub_pos.get()->vn_ms;
+        vel.ve = sub_pos.get()->ve_ms;
+        vel.vd = sub_pos.get()->vd_ms;
+    }
+
+    f32 dt = cfg_.sim_dt * POS_CTRL_DIV;
+    VelocityCmd vel_cmd = pos_ctrl_.update(target, current, vel, dt);
+
+    f32 yaw = 0;
     auto sub_att = Bus::FlyteBus::subscribe<Bus::MsgAttitudeEstimate>();
-    auto sub_gas = Bus::FlyteBus::subscribe<Bus::MsgGasCellState>();
-    auto sub_rc  = Bus::FlyteBus::subscribe<Bus::MsgRcInput>();
-    auto sub_fsm = Bus::FlyteBus::subscribe<Bus::MsgFlightState>();
+    if (sub_att.has()) yaw = sub_att.get()->yaw_rad;
+
+    last_att_cmd_ = vel_ctrl_.update(vel_cmd, vel, yaw, dt);
+}
+
+// ════════════════════════════════════════════════════════════════
+//  姿态控制 (400Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runAttitudeControl() {
+    auto sub_rc = Bus::FlyteBus::subscribe<Bus::MsgRcInput>();
 
     // ── 状态机事件处理 ──
     if (sub_rc.has()) {
@@ -292,7 +365,7 @@ void SITLManager::runFlightControl() {
         }
     }
 
-    // 自动转IN_FLIGHT（起飞后）
+    // 自动转IN_FLIGHT
     if (fsm_.state() == FlightState::TAKING_OFF && (-physics_.pos_d) > 2.0f) {
         fsm_.handleEvent(Control::FlightStateMachine::Event::AIRBORNE);
     }
@@ -302,94 +375,75 @@ void SITLManager::runFlightControl() {
         Bus::MsgFlightState{fsm_.state(), now_us()}
     );
 
-    // ── 飞控计算（仅飞行状态下执行）──
     if (!fsm_.isFlying()) {
-        // 未飞行时输出全零
         Bus::FlyteBus::publish<Bus::MsgActuatorOutput>(Bus::MsgActuatorOutput{});
         return;
     }
 
-    // 构造AttitudeCmd（从RC或自动模式）
-    AttitudeCmd cmd;
+    // 构造AttitudeCmd
+    AttitudeCmd cmd = last_att_cmd_;
     if (sub_rc.has()) {
         const auto& rc = *sub_rc.get();
-        cmd.roll   = rc.roll * 0.35f;    // max ±0.35 rad ≈ 20°
-        cmd.pitch  = rc.pitch * 0.35f;
-        cmd.yaw    = physics_.yaw + rc.yaw * 0.5f;
-        cmd.thrust = rc.throttle;
+        if (rc.throttle > 0.01f) {
+            cmd.roll   = rc.roll * 0.35f;
+            cmd.pitch  = rc.pitch * 0.35f;
+            cmd.yaw    = physics_.yaw + rc.yaw * 0.5f;
+            cmd.thrust = rc.throttle;
+        }
     }
 
-    // 姿态控制
+    // 获取EKF估计
+    auto sub_att = Bus::FlyteBus::subscribe<Bus::MsgAttitudeEstimate>();
     Attitude::AttitudeEstimator::Estimate est;
     if (sub_att.has()) {
         const auto& a = *sub_att.get();
         est.euler_rad = {a.roll_rad, a.pitch_rad, a.yaw_rad};
     }
 
+    // 获取浮力状态
+    auto sub_gas = Bus::FlyteBus::subscribe<Bus::MsgGasCellState>();
     Power::HeliumBuoyancy::Status buoy_status;
+    f32 gas_buoyancy_n = 0;
     if (sub_gas.has()) {
         const auto& g = *sub_gas.get();
         buoy_status.buoyancy_ratio = static_cast<f32>(g.buoyancy_ratio);
-        buoy_status.lift_force_n = static_cast<f32>(g.buoyancy_n);
+        buoy_status.lift_force_n   = static_cast<f32>(g.buoyancy_n);
+        gas_buoyancy_n = static_cast<f32>(g.buoyancy_n);
     }
 
     f32 dt = cfg_.sim_dt;
-    f32 gas_buoyancy_n = 0;
-    if (sub_gas.has()) gas_buoyancy_n = static_cast<f32>(sub_gas.get()->buoyancy_n);
     ActuatorOutput act_out = att_ctrl_.update(cmd, est, buoy_status, gas_buoyancy_n, dt);
 
     // 发布执行器输出
     Bus::MsgActuatorOutput msg_act;
     for (int i = 0; i < 4; i++) msg_act.motor[i] = act_out.motor[i];
     msg_act.thrust_n = act_out.thrust_n;
-
-    // 浮力轴控制信号
-    if (sub_gas.has()) {
-        const auto& g = *sub_gas.get();
-        msg_act.vent_open = static_cast<f32>(g.vent_open);
-        msg_act.pump_01   = static_cast<f32>(g.pump_active);
-    }
-
+    msg_act.vent_open = act_out.vent_open;
+    msg_act.pump_01   = act_out.pump_01;
     msg_act.ts = now_us();
     Bus::FlyteBus::publish<Bus::MsgActuatorOutput>(msg_act);
 }
 
 // ════════════════════════════════════════════════════════════════
-//  浮力控制
+//  气囊物理更新 (50Hz)
 // ════════════════════════════════════════════════════════════════
 
-void SITLManager::runBuoyancyControl() {
+void SITLManager::runGasCellUpdate() {
     auto sub_env = Bus::FlyteBus::subscribe<Bus::MsgEnvironment>();
 
     Power::GasCell::EnvInput env;
     if (sub_env.has()) {
         const auto& e = *sub_env.get();
-        env.altitude_m        = e.altitude_m;
-        env.air_temp_k        = e.air_temp_k;
-        env.air_pressure_pa   = e.air_pressure_pa;
+        env.altitude_m          = e.altitude_m;
+        env.air_temp_k          = e.air_temp_k;
+        env.air_pressure_pa     = e.air_pressure_pa;
         env.solar_elevation_rad = e.solar_elevation_rad;
         env.solar_irradiance_wm2 = e.solar_irradiance_wm2;
-        env.wind_speed_ms     = sqrt(e.wind_n_ms * e.wind_n_ms + e.wind_e_ms * e.wind_e_ms);
+        env.wind_speed_ms       = sqrt(e.wind_n_ms * e.wind_n_ms + e.wind_e_ms * e.wind_e_ms);
     }
-    env.dt = cfg_.sim_dt * 8;  // 50Hz的dt
+    env.dt = cfg_.sim_dt * POS_CTRL_DIV;
 
-    // 更新气囊
     auto gas_state = gas_cell_.update(env);
-
-    // 根据飞行状态调整目标浮力比
-    auto sub_fsm = Bus::FlyteBus::subscribe<Bus::MsgFlightState>();
-    if (sub_fsm.has()) {
-        f64 target_bw = 0.95;  // 默认巡航
-        switch (sub_fsm.get()->state) {
-            case FlightState::TAKING_OFF:    target_bw = 1.05; break;  // 起飞多充
-            case FlightState::LANDING:       target_bw = 0.85; break;  // 降落放气
-            case FlightState::HOVERING:      target_bw = 0.98; break;  // 悬停近平衡
-            case FlightState::IN_FLIGHT:      target_bw = 0.93; break;  // 巡航省气
-            case FlightState::EMERGENCY_LANDING: target_bw = 0.70; break; // 紧急大放气
-            default: break;
-        }
-        gas_cell_.setTargetBuoyancyRatio(target_bw, cfg_.aircraft_mass_kg);
-    }
 
     // 发布气囊状态
     Bus::FlyteBus::publish<Bus::MsgGasCellState>(
@@ -399,6 +453,182 @@ void SITLManager::runBuoyancyControl() {
             cfg_.aircraft_mass_kg * 9.80665 > 0 ?
                 gas_state.buoyancy_n / (cfg_.aircraft_mass_kg * 9.80665) : 0,
             gas_state.vent_open, gas_state.pump_active,
+            now_us()
+        }
+    );
+}
+
+// ════════════════════════════════════════════════════════════════
+//  浮力规划器 (1Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runBuoyancyPlanner() {
+    FlightPhase phase = determineFlightPhase();
+
+    const auto& gs = gas_cell_.state();
+    f64 gas_buoyancy_n  = gs.buoyancy_n;
+    f64 gas_volume_m3   = gs.volume_m3;
+    f64 gas_pressure_pa = gs.pressure_pa;
+    f64 weight_n        = cfg_.aircraft_mass_kg * 9.80665;
+
+    f32 wind_speed_ms = 0;
+    auto sub_env = Bus::FlyteBus::subscribe<Bus::MsgEnvironment>();
+    if (sub_env.has()) {
+        const auto& e = *sub_env.get();
+        wind_speed_ms = static_cast<f32>(std::sqrt(e.wind_n_ms * e.wind_n_ms +
+                                                     e.wind_e_ms * e.wind_e_ms));
+    }
+
+    f32 battery_pct = 100;
+    auto sub_bat = Bus::FlyteBus::subscribe<Bus::MsgBattery>();
+    if (sub_bat.has()) {
+        battery_pct = sub_bat.get()->remaining_pct;
+    }
+
+    NavPhase nav_state = NavPhase::IDLE;
+    auto sub_nav = Bus::FlyteBus::subscribe<Bus::MsgNavState>();
+    if (sub_nav.has()) {
+        nav_state = sub_nav.get()->state;
+    }
+
+    planner_.update(phase, gas_buoyancy_n, gas_volume_m3, gas_pressure_pa,
+                    weight_n, nav_state, wind_speed_ms, battery_pct);
+}
+
+// ════════════════════════════════════════════════════════════════
+//  浮力优化器 (10Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runBuoyancyOptimizer() {
+    auto sub_plan = Bus::FlyteBus::subscribe<Bus::MsgBuoyancyPlan>();
+    if (!sub_plan.has()) return;
+    const auto& plan = *sub_plan.get();
+
+    const auto& gs = gas_cell_.state();
+    f64 current_buoyancy_n = gs.buoyancy_n;
+    f64 current_volume_m3  = gs.volume_m3;
+    f64 max_volume_m3      = gas_cell_.config().max_volume_m3;
+    f64 weight_n           = cfg_.aircraft_mass_kg * 9.80665;
+
+    f32 descent_rate_ms = 0;
+    auto sub_pos = Bus::FlyteBus::subscribe<Bus::MsgPositionEstimate>();
+    if (sub_pos.has()) {
+        descent_rate_ms = -sub_pos.get()->vd_ms;
+    }
+
+    f32 wind_speed_ms = 0;
+    auto sub_env = Bus::FlyteBus::subscribe<Bus::MsgEnvironment>();
+    if (sub_env.has()) {
+        const auto& e = *sub_env.get();
+        wind_speed_ms = static_cast<f32>(std::sqrt(e.wind_n_ms * e.wind_n_ms +
+                                                     e.wind_e_ms * e.wind_e_ms));
+    }
+
+    optimizer_.update(plan, current_buoyancy_n, current_volume_m3,
+                      max_volume_m3, weight_n, descent_rate_ms, wind_speed_ms);
+}
+
+// ════════════════════════════════════════════════════════════════
+//  浮力执行器 (50Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runBuoyancyExecutor() {
+    auto sub_cmd = Bus::FlyteBus::subscribe<Bus::MsgBuoyancyCmd>();
+    if (!sub_cmd.has()) return;
+
+    // 应急降落时直接驱动气囊放气
+    if (fsm_.state() == FlightState::EMERGENCY_LANDING) {
+        f64 weight_n = cfg_.aircraft_mass_kg * 9.80665;
+        auto emer_cmd = flyte_safe_.getEmergencyBuoyancyCmd(
+            gas_cell_.state().buoyancy_n, weight_n,
+            cfg_.sim_dt * POS_CTRL_DIV);
+        gas_cell_.setVentOpen(0.8);
+        gas_cell_.setPumpActive(0.0);
+        return;
+    }
+
+    const auto& cmd = *sub_cmd.get();
+    const auto& gs  = gas_cell_.state();
+    f32 current_buoyancy_n = static_cast<f32>(gs.buoyancy_n);
+    f32 dt = cfg_.sim_dt * POS_CTRL_DIV;
+
+    Bus::MsgBuoyancyActuator act = executor_.update(cmd, current_buoyancy_n, dt);
+
+    // 驱动气囊执行器
+    gas_cell_.setVentOpen(static_cast<f64>(act.vent_open));
+    gas_cell_.setPumpActive(static_cast<f64>(act.pump_01));
+}
+
+// ════════════════════════════════════════════════════════════════
+//  安全检查 (10Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runSafetyCheck() {
+    Safety::DetectorContext ctx = buildDetectorContext();
+    f32 dt = cfg_.sim_dt * OPTIMIZER_DIV;
+    Bus::MsgFaultReport report = flyte_safe_.update(ctx, dt);
+    Bus::FlyteBus::publish<Bus::MsgFaultReport>(report);
+
+    // CRITICAL 自动触发应急降落
+    if (report.fault_level == FaultLevel::CRITICAL ||
+        report.fault_level == FaultLevel::FATAL) {
+        if (fsm_.isFlying()) {
+            fsm_.handleEvent(Control::FlightStateMachine::Event::EMERGENCY);
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
+//  导航 (10Hz)
+// ════════════════════════════════════════════════════════════════
+
+void SITLManager::runNavigation() {
+    if (!fsm_.isFlying()) return;
+
+    auto sub_pos = Bus::FlyteBus::subscribe<Bus::MsgPositionEstimate>();
+    NEDPosition current;
+    if (sub_pos.has()) {
+        current.north = sub_pos.get()->north_m;
+        current.east  = sub_pos.get()->east_m;
+        current.down  = sub_pos.get()->down_m;
+    }
+
+    f32 dt = cfg_.sim_dt * OPTIMIZER_DIV;
+    auto nav_out = navigator_.update(current, dt);
+
+    f32 wind_speed_ms = 0;
+    f32 wind_heading_rad = 0;
+    auto sub_env = Bus::FlyteBus::subscribe<Bus::MsgEnvironment>();
+    if (sub_env.has()) {
+        const auto& e = *sub_env.get();
+        wind_speed_ms = static_cast<f32>(std::sqrt(e.wind_n_ms * e.wind_n_ms +
+                                                     e.wind_e_ms * e.wind_e_ms));
+        wind_heading_rad = static_cast<f32>(std::atan2(e.wind_e_ms, e.wind_n_ms));
+    }
+
+    f32 ground_speed = 0;
+    if (sub_pos.has()) {
+        f32 vn = sub_pos.get()->vn_ms;
+        f32 ve = sub_pos.get()->ve_ms;
+        ground_speed = std::sqrt(vn * vn + ve * ve);
+    }
+
+    bool climbing = false;
+    bool descending = false;
+    if (sub_pos.has()) {
+        climbing   = sub_pos.get()->vd_ms < -0.5f;
+        descending = sub_pos.get()->vd_ms > 0.5f;
+    }
+
+    Bus::FlyteBus::publish<Bus::MsgNavState>(
+        Bus::MsgNavState{
+            Navigation::toNavPhase(nav_out.state),
+            nav_out.bearing_rad,
+            ground_speed,
+            wind_heading_rad,
+            wind_speed_ms,
+            climbing,
+            descending,
             now_us()
         }
     );
@@ -416,85 +646,70 @@ void SITLManager::applyForces(f32 dt) {
     f32 g = 9.80665f;
     f32 mass = cfg_.aircraft_mass_kg;
 
-    // 1. 推力
     f32 thrust_n = 0;
     if (sub_act.has()) thrust_n = sub_act.get()->thrust_n;
 
-    // 2. 浮力
     f64 buoyancy_n = 0;
     if (sub_gas.has()) buoyancy_n = sub_gas.get()->buoyancy_n;
 
-    // 3. 重力
     f32 weight_n = mass * g;
 
-    // 4. 气动阻力
     f32 cd = cfg_.drag_coefficient;
     f32 drag_n = cd * physics_.vel_n;
     f32 drag_e = cd * physics_.vel_e;
     f32 drag_d = cd * physics_.vel_d;
 
-    // 5. 风力
     f64 wind_n = 0, wind_e = 0;
     if (sub_env.has()) {
         wind_n = sub_env.get()->wind_n_ms;
         wind_e = sub_env.get()->wind_e_ms;
     }
-    // 风力简化：风速差 × 阻力系数
     f32 wind_force_n = cd * (static_cast<f32>(wind_n) - physics_.vel_n) * 0.1f;
     f32 wind_force_e = cd * (static_cast<f32>(wind_e) - physics_.vel_e) * 0.1f;
 
-    // 6. 合力（NED坐标系，down为正）
     f32 F_n = -drag_n + wind_force_n;
     f32 F_e = -drag_e + wind_force_e;
     f32 F_d = weight_n - static_cast<f32>(buoyancy_n) - thrust_n - drag_d;
 
-    // 7. 加速度
     f32 a_n = F_n / mass;
     f32 a_e = F_e / mass;
     f32 a_d = F_d / mass;
 
-    // 8. 速度积分
     physics_.vel_n += a_n * dt;
     physics_.vel_e += a_e * dt;
     physics_.vel_d += a_d * dt;
 
-    // 速度限幅
     f32 horiz_speed = sqrtf(physics_.vel_n * physics_.vel_n + physics_.vel_e * physics_.vel_e);
-    if (horiz_speed > 18.0f) {  // max 18 m/s
+    if (horiz_speed > 18.0f) {
         f32 ratio = 18.0f / horiz_speed;
         physics_.vel_n *= ratio;
         physics_.vel_e *= ratio;
     }
-    physics_.vel_d = std::clamp(physics_.vel_d, -8.0f, 5.0f);  // climb 8, descent 5
+    physics_.vel_d = std::clamp(physics_.vel_d, -8.0f, 5.0f);
 
-    // 9. 位置积分
     physics_.pos_n += physics_.vel_n * dt;
     physics_.pos_e += physics_.vel_e * dt;
     physics_.pos_d += physics_.vel_d * dt;
 
-    // 10. 地面碰撞保护
-    if (physics_.pos_d > 0) {  // 不能低于地面
+    if (physics_.pos_d > 0) {
         physics_.pos_d = 0;
         if (physics_.vel_d > 0) physics_.vel_d = 0;
     }
 
-    // 11. 姿态简化更新（从指令直接设置，后续接完整6DOF）
     if (sub_act.has()) {
-        // 姿态跟踪响应（一阶低通）
-        f32 tau = 0.1f;  // 时间常数
-        physics_.roll  += (0 - physics_.roll) * dt / tau;   // 简化：roll/pitch暂为零
+        f32 tau = 0.1f;
+        physics_.roll  += (0 - physics_.roll) * dt / tau;
         physics_.pitch += (0 - physics_.pitch) * dt / tau;
     }
 }
 
 // ════════════════════════════════════════════════════════════════
-//  环境更新
+//  环境更新 (50Hz)
 // ════════════════════════════════════════════════════════════════
 
 void SITLManager::updateEnvironment() {
     f64 alt = -physics_.pos_d;
 
-    // ISA大气模型
     f64 T = 288.15 - 0.0065 * alt;
     f64 P = 101325.0 * pow(1.0 - 0.0065 * alt / 288.15, 5.255);
 
@@ -509,27 +724,92 @@ void SITLManager::updateEnvironment() {
 }
 
 // ════════════════════════════════════════════════════════════════
-//  安全检查
+//  辅助方法
 // ════════════════════════════════════════════════════════════════
 
-void SITLManager::runSafetyCheck() {
-    Bus::MsgSafetyStatus safety;
-    safety.safe = true;
+FlightPhase SITLManager::determineFlightPhase() const {
+    FlightState fs = fsm_.state();
 
-    f32 alt = -physics_.pos_d;
-    if (alt > 300.0f) {
-        safety.safe = false;
-        safety.warnings.push_back("Altitude exceeds 300m limit");
+    switch (fs) {
+    case FlightState::DISARMED:
+    case FlightState::STANDBY:
+        return FlightPhase::GROUND;
+    case FlightState::TAKING_OFF:
+        return FlightPhase::CLIMBING;
+    case FlightState::IN_FLIGHT:
+    case FlightState::WAYPOINT_NAV: {
+        auto sub_pos = Bus::FlyteBus::subscribe<Bus::MsgPositionEstimate>();
+        if (sub_pos.has()) {
+            f32 vd = sub_pos.get()->vd_ms;
+            if (vd < -0.5f)   return FlightPhase::CLIMBING;
+            if (vd > 0.5f)    return FlightPhase::DESCENDING;
+        }
+        return FlightPhase::CRUISING;
+    }
+    case FlightState::HOVERING:
+        return FlightPhase::HOVERING;
+    case FlightState::LANDING:
+        return FlightPhase::LANDING;
+    case FlightState::EMERGENCY_LANDING:
+    case FlightState::FAILSAFE:
+        return FlightPhase::EMERGENCY;
+    default:
+        return FlightPhase::GROUND;
+    }
+}
+
+Safety::DetectorContext SITLManager::buildDetectorContext() const {
+    Safety::DetectorContext ctx;
+    ctx.current_ts = now_us();
+
+    const auto& est = ekf_.last();
+    ctx.ekf_confidence_att = est.confidence_att;
+    ctx.ekf_confidence_pos = est.confidence_pos;
+    ctx.ekf_confidence_vel = est.confidence_vel;
+    ctx.last_imu_ts = est.ts;
+
+    auto sub_gps = Bus::FlyteBus::subscribe<Bus::MsgGpsRaw>();
+    if (sub_gps.has()) ctx.last_gps_ts = sub_gps.get()->ts;
+
+    auto sub_baro = Bus::FlyteBus::subscribe<Bus::MsgBaro>();
+    if (sub_baro.has()) ctx.last_baro_ts = sub_baro.get()->ts;
+
+    ctx.roll_error  = std::fabs(last_att_cmd_.roll  - est.euler_rad.x);
+    ctx.pitch_error = std::fabs(last_att_cmd_.pitch - est.euler_rad.y);
+    ctx.yaw_error   = std::fabs(last_att_cmd_.yaw   - est.euler_rad.z);
+
+    auto sub_act = Bus::FlyteBus::subscribe<Bus::MsgActuatorOutput>();
+    if (sub_act.has()) {
+        f32 max_m = 0;
+        for (int i = 0; i < 4; i++) {
+            max_m = std::max(max_m, sub_act.get()->motor[i]);
+        }
+        ctx.max_motor_output = max_m;
+        ctx.actuator_saturated = (max_m > 0.95f);
     }
 
-    auto sub_gas = Bus::FlyteBus::subscribe<Bus::MsgGasCellState>();
-    if (sub_gas.has() && sub_gas.get()->pressure_pa > 110000) {
-        safety.safe = false;
-        safety.warnings.push_back("Gas cell overpressure");
+    auto sub_bat = Bus::FlyteBus::subscribe<Bus::MsgBattery>();
+    if (sub_bat.has()) {
+        ctx.battery_percent = sub_bat.get()->remaining_pct;
     }
 
-    safety.ts = now_us();
-    Bus::FlyteBus::publish<Bus::MsgSafetyStatus>(safety);
+    const auto& gs = gas_cell_.state();
+    ctx.helium_pressure_pa = gs.pressure_pa;
+    ctx.gas_buoyancy_n     = gs.buoyancy_n;
+    ctx.weight_n           = cfg_.aircraft_mass_kg * 9.80665;
+    if (ctx.weight_n > 0) {
+        ctx.buoyancy_margin_pct = (ctx.gas_buoyancy_n - ctx.weight_n * 0.7) / ctx.weight_n * 100.0;
+    }
+
+    ctx.tilt_rad = std::sqrt(est.euler_rad.x * est.euler_rad.x +
+                              est.euler_rad.y * est.euler_rad.y);
+    ctx.vibration_level = std::sqrt(
+        est.gyro_bias.x * est.gyro_bias.x +
+        est.gyro_bias.y * est.gyro_bias.y +
+        est.gyro_bias.z * est.gyro_bias.z
+    ) * 10.0f;
+
+    return ctx;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -573,6 +853,11 @@ SITLManager::TelemetrySnapshot SITLManager::telemetry() const {
         snap.pump_active    = sub_gas.get()->pump_active;
     }
 
+    auto sub_bat = Bus::FlyteBus::subscribe<Bus::MsgBattery>();
+    if (sub_bat.has()) {
+        snap.battery_pct = sub_bat.get()->remaining_pct;
+    }
+
     snap.sim_time_s  = sim_time_s_;
     snap.step_count  = step_count_;
     return snap;
@@ -583,8 +868,9 @@ void SITLManager::reset() {
     physics_.pos_d = -cfg_.launch_altitude_m;
     sim_time_s_ = 0;
     step_count_ = 0;
+    last_att_cmd_ = AttitudeCmd{};
     Bus::FlyteBus::reset();
-    printf("[SITL] Reset\n");
+    printf("[SITL v2.0] Reset\n");
 }
 
 } // namespace FlyteOS::Sim

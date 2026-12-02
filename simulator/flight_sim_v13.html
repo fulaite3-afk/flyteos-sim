@@ -232,7 +232,7 @@ body{background:#000;overflow:hidden;font-family:'Noto Sans SC','微软雅黑',s
 
 // ── 常量 ──
 const TERRAIN_SIZE   = 6000;
-const TERRAIN_SEG    = 200;
+const TERRAIN_SEG    = 128;  // 200→128，顶点数减少60%，视觉差异极小
 const ELEV_EXAG      = 4.2;
 const MAX_ALT        = 320;
 const CRUISE_ALT     = 220;
@@ -256,40 +256,55 @@ const PRESET_WAYPOINTS = [
   { ox:-280, oz:-420, alt:  90, name:'WP6',  phase:'DESCENT'},
 ];
 
-// ── Three.js 核心 ──
-const canvas   = document.getElementById('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setSize(innerWidth, innerHeight);
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type    = THREE.PCFSoftShadowMap;
-renderer.toneMapping        = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.15;
+// ── Three.js 核心（对象延迟到 init() 中创建，避免顶层同步阻塞）──
+const canvasEl = document.getElementById('c');
+let renderer, scene, camera, sun, fillLight;
 
-const scene  = new THREE.Scene();
-scene.fog    = new THREE.FogExp2(0x8abed8, 0.00007);
+function createRenderer() {
+  // WebGL 可用性检查
+  const testCanvas = document.createElement('canvas');
+  const gl = testCanvas.getContext('webgl') || testCanvas.getContext('experimental-webgl');
+  if (!gl) {
+    throw new Error('WebGL 不可用，请使用支持 WebGL 的浏览器');
+  }
 
-const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.5, 26000);
+  const r = new THREE.WebGLRenderer({ canvas: canvasEl, antialias: true, powerPreference: 'high-performance' });
+  r.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+  r.setSize(innerWidth, innerHeight);
+  r.shadowMap.enabled = true;
+  r.shadowMap.type    = THREE.PCFShadowMap;
+  r.toneMapping        = THREE.ACESFilmicToneMapping;
+  r.toneMappingExposure = 1.15;
+  return r;
+}
 
-// ── 灯光 ──
-scene.add(new THREE.AmbientLight(0xd0e8ff, 0.55));
+function createSceneAndCamera() {
+  const s = new THREE.Scene();
+  s.fog = new THREE.FogExp2(0x8abed8, 0.00007);
 
-const sun = new THREE.DirectionalLight(0xfff8e8, 1.6);
-sun.position.set(700, 1400, 500);
-sun.castShadow = true;
-sun.shadow.mapSize.width  = 2048;
-sun.shadow.mapSize.height = 2048;
-sun.shadow.camera.near    = 10;
-sun.shadow.camera.far     = 6000;
-sun.shadow.camera.left    = sun.shadow.camera.bottom = -3000;
-sun.shadow.camera.right   = sun.shadow.camera.top    =  3000;
-sun.shadow.bias           = -0.0003;
-scene.add(sun);
+  // 灯光
+  s.add(new THREE.AmbientLight(0xd0e8ff, 0.55));
+  const _sun = new THREE.DirectionalLight(0xfff8e8, 1.6);
+  _sun.position.set(700, 1400, 500);
+  _sun.castShadow = true;
+  _sun.shadow.mapSize.width  = 1024;
+  _sun.shadow.mapSize.height = 1024;
+  _sun.shadow.camera.near    = 10;
+  _sun.shadow.camera.far     = 3000;
+  _sun.shadow.camera.left    = _sun.shadow.camera.bottom = -1500;
+  _sun.shadow.camera.right   = _sun.shadow.camera.top    =  1500;
+  _sun.shadow.bias           = -0.0003;
+  s.add(_sun);
 
-// 补光
-const fillLight = new THREE.DirectionalLight(0x6699cc, 0.3);
-fillLight.position.set(-500, 400, -300);
-scene.add(fillLight);
+  const _fillLight = new THREE.DirectionalLight(0x6699cc, 0.3);
+  _fillLight.position.set(-500, 400, -300);
+  s.add(_fillLight);
+
+  // 天空球
+  s.add(new THREE.Mesh(new THREE.SphereGeometry(20000, 32, 16), skyMat));
+
+  return { scene: s, sun: _sun, fillLight: _fillLight };
+}
 
 // ── 天空着色器 ──
 const skyMat = new THREE.ShaderMaterial({
@@ -324,7 +339,7 @@ const skyMat = new THREE.ShaderMaterial({
     }
   `
 });
-scene.add(new THREE.Mesh(new THREE.SphereGeometry(20000, 32, 16), skyMat));
+// 天空球在 createSceneAndCamera() 中创建
 
 // ════════════════════════════════════════════════════════════════
 //  程序化地形
@@ -443,15 +458,15 @@ function generateTerrainHeight(geo) {
     const nx = (x / TERRAIN_SIZE) * 7;
     const nz = (z / TERRAIN_SIZE) * 7;
 
-    let e = fbm(nx, nz, 7) + 0.5;
-    const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, nz * 0.6 + 80, 4));
+    let e = fbm(nx, nz, 5) + 0.5;  // 7→5 减少计算量
+    const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, nz * 0.6 + 80, 3));  // 4→3
     e = e * 0.55 + ridge * 0.45;
 
     // 边缘圆滑淡出
     const dr = Math.sqrt(x * x + z * z) / (TERRAIN_SIZE * 0.5);
     const fade = Math.max(0, 1 - Math.pow(dr, 2.5) * 0.35);
 
-    const hills = (fbm(nx * 0.25, nz * 0.25, 4) + 0.5) * 0.22;
+    const hills = (fbm(nx * 0.25, nz * 0.25, 3) + 0.5) * 0.22;  // 4→3
     e = (e * fade + hills * 0.15);
     e = Math.max(0, e);
 
@@ -565,30 +580,39 @@ function createCloudSystem() {
   }
 }
 
-// 穿云检测
+// 穿云检测（每2帧检测一次，缓存结果）
+let _lastCloudResult = { inCloud: false, density: 0 };
 function checkCloudPenetration(alt, px, pz) {
+  if (_hudFrame % 2 !== 0) return _lastCloudResult;
+
   let inCloud = false, density = 0;
   for (const cloud of clouds) {
     const dy = Math.abs(alt - cloud.position.y);
     if (dy >= 42) continue;
     const dx = px - cloud.position.x, dz = pz - cloud.position.z;
-    const hdist = Math.sqrt(dx * dx + dz * dz);
+    const hdist2 = dx * dx + dz * dz;  // 避免 sqrt
     const radius = 80 * cloud.userData.scale;
-    if (hdist < radius) {
+    if (hdist2 < radius * radius) {
       inCloud = true;
+      const hdist = Math.sqrt(hdist2);
       const d = (1 - dy / 42) * (1 - hdist / radius);
       if (d > density) density = d;
     }
   }
-  return { inCloud, density };
+  _lastCloudResult = { inCloud, density };
+  return _lastCloudResult;
 }
 
 function updateClouds(t) {
+  // 云层位置每4帧更新一次（视觉差异极小，CPU节省75%）
+  if (typeof _hudFrame !== 'undefined' && _hudFrame % 4 !== 0) return;
+
   const boundary = TERRAIN_SIZE * 0.42;
+  const dt4 = 4; // 补偿4帧的位移
   for (const cloud of clouds) {
     const ud = cloud.userData;
-    cloud.position.x += ud.speedX * 0.5;
-    cloud.position.z += ud.speedZ * 0.3;
+    cloud.position.x += ud.speedX * 0.5 * dt4;
+    cloud.position.z += ud.speedZ * 0.3 * dt4;
     cloud.position.y  = ud.baseY + Math.sin(t * 0.001 + ud.phase) * ud.amplitude;
     if (cloud.position.x > boundary)  cloud.position.x = -boundary;
     if (cloud.position.x < -boundary) cloud.position.x =  boundary;
@@ -838,38 +862,48 @@ function buildWaypointMarkers() {
   });
 }
 
-// ── 轨迹线 ──
-let _trailGeo = null;
-let _trailMat = null;
+// ── 轨迹线（预分配 Buffer，避免每帧 GC）──
+const TRAIL_MAX = 600;
+let _trailPosBuf, _trailColBuf, _trailGeo, _trailMat;
+
+function createTrailLine() {
+  _trailPosBuf  = new Float32Array(TRAIL_MAX * 3);
+  _trailColBuf  = new Float32Array(TRAIL_MAX * 3);
+  _trailGeo     = new THREE.BufferGeometry();
+  _trailMat     = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85 });
+  _trailGeo.setAttribute('position', new THREE.BufferAttribute(_trailPosBuf, 3));
+  _trailGeo.setAttribute('color',    new THREE.BufferAttribute(_trailColBuf, 3));
+  _trailGeo.setDrawRange(0, 0);
+  trailLine = new THREE.Line(_trailGeo, _trailMat);
+  scene.add(trailLine);
+}
+let _trailDirty = false;
 
 function updateTrailLine() {
   if (trail3D.length < 2) {
-    if (trailLine) { scene.remove(trailLine); trailLine = null; }
+    _trailGeo.setDrawRange(0, 0);
     return;
   }
 
-  const pts = trail3D.map(p => new THREE.Vector3(p.x, p.y, p.z));
+  const len = trail3D.length;
+  const posAttr = _trailGeo.getAttribute('position');
+  const colAttr = _trailGeo.getAttribute('color');
 
-  // 复用 geometry 避免每帧重建
-  if (!_trailGeo) {
-    _trailGeo = new THREE.BufferGeometry();
-    _trailMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85 });
-  }
-
-  _trailGeo.setFromPoints(pts);
-  const colors = [];
-  for (const p of pts) {
+  for (let i = 0; i < len; i++) {
+    const p = trail3D[i];
     const t = Math.min(p.y / MAX_ALT, 1);
-    colors.push(0.05, 0.2 + t * 0.8, 1.0 - t * 0.4);
+    const i3 = i * 3;
+    _trailPosBuf[i3]     = p.x;
+    _trailPosBuf[i3 + 1] = p.y;
+    _trailPosBuf[i3 + 2] = p.z;
+    _trailColBuf[i3]     = 0.05;
+    _trailColBuf[i3 + 1] = 0.2 + t * 0.8;
+    _trailColBuf[i3 + 2] = 1.0 - t * 0.4;
   }
-  _trailGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
 
-  if (!trailLine) {
-    trailLine = new THREE.Line(_trailGeo, _trailMat);
-    scene.add(trailLine);
-  } else {
-    trailLine.geometry = _trailGeo;
-  }
+  posAttr.needsUpdate = true;
+  colAttr.needsUpdate = true;
+  _trailGeo.setDrawRange(0, len);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -919,9 +953,13 @@ function activateAllSystems() {
 // ════════════════════════════════════════════════════════════════
 //  飞行逻辑
 // ════════════════════════════════════════════════════════════════
-const drone = createAerostat();
-scene.add(drone);
-drone.scale.setScalar(3.5);
+let drone = null;
+
+function createDrone() {
+  drone = createAerostat();
+  scene.add(drone);
+  drone.scale.setScalar(3.5);
+}
 
 function updateFlight(dt) {
   if (!ds.isAuto && ds.phase === 'GROUNDED') {
@@ -957,23 +995,26 @@ function updateFlight(dt) {
   drone.rotation.y = ds.hdg * Math.PI / 180;
   drone.rotation.x = Math.min(ds.spd / DRONE_SPEED, 1) * 0.12;
 
-  // 螺旋桨旋转
+  // 螺旋桨旋转（使用缓存引用，避免每帧 traverse）
   if (ds.propRPM > 0) {
-    drone.traverse(o => {
-      if (o.userData.isProp) o.rotation.x += dt * ds.propRPM * 0.0012;
-    });
+    if (!_propCache.length) {
+      drone.traverse(o => { if (o.userData.isProp) _propCache.push(o); });
+    }
+    for (let i = 0, len = _propCache.length; i < len; i++) {
+      _propCache[i].rotation.x += dt * ds.propRPM * 0.0012;
+    }
   }
 
-  // 轨迹记录（每0.5秒一个点）
+  // 轨迹记录（位移>8m时记录，避免密集数据）
   if (trail3D.length === 0 || (trail3D.length > 0 &&
       Math.abs(ds.pos.x - trail3D[trail3D.length - 1].x) + Math.abs(ds.pos.z - trail3D[trail3D.length - 1].z) > 8)) {
     trail3D.push({ x: ds.pos.x, y: ds.alt, z: ds.pos.z });
-    if (trail3D.length > 600) trail3D.shift();
+    if (trail3D.length > TRAIL_MAX) trail3D.splice(0, trail3D.length - TRAIL_MAX);  // 批量裁剪，避免逐个shift
     updateTrailLine();
   }
 
   altHistory.push(ds.alt);
-  if (altHistory.length > 500) altHistory.shift();
+  if (altHistory.length > 500) altHistory.splice(0, altHistory.length - 500);  // 批量裁剪
 
   // 穿云效果
   const { inCloud, density } = checkCloudPenetration(ds.alt, ds.pos.x, ds.pos.z);
@@ -1131,8 +1172,12 @@ function updateCamera() {
 // ════════════════════════════════════════════════════════════════
 //  HUD 更新
 // ════════════════════════════════════════════════════════════════
+// ── HUD 节流：Canvas 2D 绘制每3帧执行一次 ──
+let _hudFrame = 0;
+
 function updateHUD() {
-  document.getElementById('tv-alt').textContent  = ds.alt.toFixed(1);  // MSL绝对高度
+  _hudFrame++;
+  document.getElementById('tv-alt').textContent  = ds.alt.toFixed(1);
   document.getElementById('tv-spd').textContent  = ds.spd.toFixed(1);
   document.getElementById('tv-hdg').textContent  = String(Math.round(ds.hdg)).padStart(3, '0');
   document.getElementById('sm-spd').textContent  = ds.spd.toFixed(1);
@@ -1161,8 +1206,11 @@ function updateHUD() {
   const pct = Math.min(agl / MAX_ALT * 100, 100);
   document.getElementById('altbar-fill').style.height = pct + '%';
 
-  drawMinimap();
-  drawAltProfile();
+  // Canvas 2D 重绘节流：每3帧绘制一次（≈20fps@60fps）
+  if (_hudFrame % 3 === 0) {
+    drawMinimap();
+    drawAltProfile();
+  }
 
   // FLIGHT DATA: LAT/LNG based on aircraft position (generic reference 28.00N, 112.00E)
   const latRef = 28.0, lngRef = 112.0;
@@ -1362,11 +1410,25 @@ let _fpsTime = 0;
 let _fpsValue = 0;
 let _renderActive = false;
 
+// ── 缓存引用，避免每帧 traverse ──
+const _billboards = [];
+const _navLights  = [];
+const _propCache  = [];
+
+function cacheSceneRefs() {
+  scene.traverse(o => {
+    if (o.userData.isBillboard) _billboards.push(o);
+    if (o.userData.isNavLight)  _navLights.push(o);
+  });
+}
+
 function startRenderLoop() {
   lastTime = performance.now();
   _fpsTime = lastTime;
   _frameCount = 0;
   _renderActive = true;
+
+  cacheSceneRefs(); // 一次性缓存
 
   function tick() {
     if (!_renderActive) return;
@@ -1389,14 +1451,18 @@ function startRenderLoop() {
       updateHUD();
       updateClouds(now);
 
-      // 公告板始终朝向相机
-      scene.traverse(o => { if (o.userData.isBillboard) o.lookAt(camera.position); });
+      // 公告板朝向相机（使用缓存引用，O(n) → O(k)）
+      for (let i = 0, len = _billboards.length; i < len; i++) {
+        _billboards[i].lookAt(camera.position);
+      }
 
-      // 导航灯闪烁
+      // 导航灯闪烁（使用缓存引用）
       const flash = Math.sin(now * 0.0025) > 0;
-      scene.traverse(o => {
-        if (o.userData.isNavLight && o.material) o.material.opacity = flash ? 1 : 0.15;
-      });
+      const navOp = flash ? 1 : 0.15;
+      for (let i = 0, len = _navLights.length; i < len; i++) {
+        const o = _navLights[i];
+        if (o.material) o.material.opacity = navOp;
+      }
 
       renderer.render(scene, camera);
     } catch (err) {
@@ -1418,18 +1484,21 @@ function buildTerrainTextureAsync(sz, onProgress, onComplete) {
   const img  = ctx.createImageData(sz, sz);
   const d    = img.data;
 
-  const BATCH = 64; // 每帧处理64行
+  const BATCH = 8; // 每帧处理8行（64行在浏览器中阻塞80-170ms，8行约10-20ms，不卡UI）
   let py = 0;
+  let batchCount = 0;
+  const tStart = performance.now();
 
   function processBatch() {
     const endPy = Math.min(py + BATCH, sz);
+    const tBatch = performance.now();
     for (; py < endPy; py++) {
       for (let px = 0; px < sz; px++) {
         const nx = (px / sz) * 7 + 0.5;
         const ny = (py / sz) * 7 + 0.5;
 
-        let e = fbm(nx, ny, 7) + 0.5;
-        const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, ny * 0.6 + 80, 4));
+        let e = fbm(nx, ny, 5) + 0.5;  // 7→5 迭代，减少计算量
+        const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, ny * 0.6 + 80, 3));  // 4→3
         e = e * 0.55 + ridge * 0.45;
         e = Math.max(0, Math.min(1, e));
 
@@ -1476,7 +1545,14 @@ function buildTerrainTextureAsync(sz, onProgress, onComplete) {
         d[idx + 2] = Math.min(255, Math.max(0, b + detail));
         d[idx + 3] = 255;
       }
-      if (onProgress) onProgress(py / sz);
+    }
+    // onProgress 每批调用一次（不是每行），避免频繁DOM回流
+    if (onProgress) onProgress(py / sz);
+    batchCount++;
+    const tBatchEnd = performance.now();
+    if (batchCount % 8 === 0 || py >= sz) {
+      console.log('[TEX] 批次 ' + batchCount + '/' + Math.ceil(sz/BATCH) + 
+        ' 行' + py + '/' + sz + ' 本批' + (tBatchEnd - tBatch).toFixed(1) + 'ms 累计' + (tBatchEnd - tStart).toFixed(0) + 'ms');
     }
 
     if (py < sz) {
@@ -1490,7 +1566,7 @@ function buildTerrainTextureAsync(sz, onProgress, onComplete) {
   setTimeout(processBatch, 0);
 }
 
-// ── 同步版本保留（用于小纹理）─
+// ── 同步版本（初始化时使用，一次性完成）─
 function buildTerrainTexture(sz) {
   const cv   = document.createElement('canvas');
   cv.width   = cv.height = sz;
@@ -1503,8 +1579,8 @@ function buildTerrainTexture(sz) {
       const nx = (px / sz) * 7 + 0.5;
       const ny = (py / sz) * 7 + 0.5;
 
-      let e = fbm(nx, ny, 7) + 0.5;
-      const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, ny * 0.6 + 80, 4));
+      let e = fbm(nx, ny, 5) + 0.5;  // 7→5 减少计算量
+      const ridge = 1 - Math.abs(fbm(nx * 0.6 + 80, ny * 0.6 + 80, 3));  // 4→3
       e = e * 0.55 + ridge * 0.45;
       e = Math.max(0, Math.min(1, e));
 
@@ -1557,65 +1633,141 @@ function buildTerrainTexture(sz) {
 }
 
 // ════════════════════════════════════════════════════════════════
-//  初始化
+//  初始化（所有 THREE.js 对象在此创建，避免顶层同步阻塞）
 // ════════════════════════════════════════════════════════════════
 async function init() {
   const progFill = document.getElementById('prog-fill');
   const progText = document.getElementById('prog-text');
+  const tTotal = performance.now();
+
+  function step(label, pct) {
+    const elapsed = (performance.now() - tTotal).toFixed(0);
+    console.log('[INIT ' + elapsed + 'ms] ' + label);
+    progFill.style.width = pct + '%';
+    progText.textContent = label + ' (' + elapsed + 'ms)';
+  }
 
   try {
-    progFill.style.width = '5%';
-    progText.textContent = '生成地形高程...';
+    // ── Step 1: 创建渲染器（含 WebGL 检查）──
+    step('初始化 WebGL...', 3);
+    await new Promise(r => setTimeout(r, 10));
+
+    renderer = createRenderer();
+    const result = createSceneAndCamera();
+    scene = result.scene;
+    sun = result.sun;
+    fillLight = result.fillLight;
+    camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.5, 26000);
+
+    step('生成地形高程...', 8);
     await new Promise(r => setTimeout(r, 30));
 
-    // 先创建地形几何体（快速）
+    // ── Step 2: 创建地形几何体 ──
     const geo = new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEG, TERRAIN_SEG);
     geo.rotateX(-Math.PI / 2);
+    const tGeo = performance.now();
     generateTerrainHeight(geo);
+    console.log('[INIT] 地形高程计算耗时: ' + (performance.now() - tGeo).toFixed(0) + 'ms');
 
-    progFill.style.width = '15%';
-    progText.textContent = '生成地貌纹理（分帧）...';
+    step('生成地貌纹理...', 15);
+    await new Promise(r => setTimeout(r, 10));
 
-    // 使用异步纹理生成，显示进度
-    const terrainMesh = await new Promise((resolve) => {
-      buildTerrainTextureAsync(1024, (p) => {
-        // 15% -> 45% 映射纹理生成进度
-        progFill.style.width = (15 + p * 30) + '%';
-      }, (texCanvas) => {
-        const tex = new THREE.CanvasTexture(texCanvas);
-        tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-        tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    // ── Step 3: Web Worker 后台生成纹理（完全不阻塞主线程）──
+    const tTexStart = performance.now();
+    const texCanvas = await new Promise((resolve, reject) => {
+      // 尝试使用 Web Worker
+      let worker;
+      try {
+        worker = new Worker('terrain_worker.js');
+      } catch (e) {
+        console.warn('[INIT] Web Worker 不可用，回退到同步生成');
+        resolve(buildTerrainTexture(512));
+        return;
+      }
+      
+      const TIMEOUT = 20000; // 20秒超时
+      const timeoutId = setTimeout(() => {
+        worker.terminate();
+        console.warn('[INIT] Worker 超时，回退到同步生成');
+        resolve(buildTerrainTexture(512));
+      }, TIMEOUT);
+      
+      worker.onmessage = (e) => {
+        clearTimeout(timeoutId);
+        const msg = e.data;
+        
+        if (msg.type === 'progress') {
+          const pct = (15 + msg.progress * 30).toFixed(0);
+          progFill.style.width = pct + '%';
+          progText.textContent = '生成地貌纹理... ' + (msg.progress * 100).toFixed(0) + '%';
+        } else if (msg.type === 'complete') {
+          console.log('[INIT] Worker 纹理生成完成，耗时: ' + msg.time.toFixed(0) + 'ms (Worker线程)');
+          
+          // 从 transferable buffer 重建 ImageData
+          const imgData = new ImageData(new Uint8ClampedArray(msg.data), msg.size, msg.size);
+          const cv = document.createElement('canvas');
+          cv.width = cv.height = msg.size;
+          const ctx = cv.getContext('2d');
+          ctx.putImageData(imgData, 0, 0);
+          
+          worker.terminate();
+          resolve(cv);
+        }
+      };
+      
+      worker.onerror = (err) => {
+        clearTimeout(timeoutId);
+        console.error('[INIT] Worker 错误:', err);
+        worker.terminate();
+        resolve(buildTerrainTexture(512));
+      };
+      
+      worker.postMessage({ size: 512 });
+    });
+    
+    console.log('[INIT] 纹理生成完成（含回退），耗时: ' + (performance.now() - tTexStart).toFixed(0) + 'ms');
+    
+    const tex = new THREE.CanvasTexture(texCanvas);
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
 
-        const mat = new THREE.MeshStandardMaterial({
-          map:       tex,
-          roughness: 0.88,
-          metalness: 0.02,
-        });
-
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.receiveShadow = true;
-        mesh.name = 'terrain';
-        scene.add(mesh);
-        _terrainMesh = mesh;  // 保存引用供高度查询
-        resolve(mesh);
-      });
+    const mat = new THREE.MeshStandardMaterial({
+      map:       tex,
+      roughness: 0.88,
+      metalness: 0.02,
     });
 
-    progFill.style.width = '50%';
-    progText.textContent = '创建低空云层系统...';
-    await new Promise(r => setTimeout(r, 30));
+    const terrainMesh = new THREE.Mesh(geo, mat);
+    terrainMesh.receiveShadow = true;
+    terrainMesh.name = 'terrain';
+    scene.add(terrainMesh);
+    _terrainMesh = terrainMesh;
+
+    // ── Step 4: 创建飞艇模型 ──
+    step('加载飞艇模型...', 50);
+    await new Promise(r => setTimeout(r, 10));
+
+    createDrone();
+
+    // ── Step 5: 创建轨迹线 ──
+    createTrailLine();
+
+    // ── Step 6: 创建云层 ──
+    step('创建低空云层系统...', 60);
+    await new Promise(r => setTimeout(r, 10));
 
     createCloudSystem();
-    progFill.style.width = '75%';
-    progText.textContent = '加载航点标记...';
-    await new Promise(r => setTimeout(r, 30));
+
+    // ── Step 7: 创建航点标记 ──
+    step('加载航点标记...', 80);
+    await new Promise(r => setTimeout(r, 10));
 
     buildWaypointMarkers();
-    progFill.style.width = '90%';
-    progText.textContent = '初始化飞控系统...';
-    await new Promise(r => setTimeout(r, 30));
 
-    // 初始系统状态
+    // ── Step 8: 初始化系统状态 ──
+    step('初始化飞控系统...', 92);
+    await new Promise(r => setTimeout(r, 10));
+
     document.getElementById('sd-pwr').classList.add('on');
     document.getElementById('sd-gps').classList.add('on');
 
@@ -1625,18 +1777,18 @@ async function init() {
     addLog('☁ 低空云层: 100-290m 高度带 (38朵)', 'info');
     addLog('点击「执行完整飞行任务」开始', 'info');
 
-    progFill.style.width = '100%';
-    progText.textContent = '就绪！';
-    await new Promise(r => setTimeout(r, 500));
+    step('就绪！', 100);
+    await new Promise(r => setTimeout(r, 400));
 
     const loadEl = document.getElementById('loading');
     loadEl.style.opacity = '0';
     setTimeout(() => loadEl.style.display = 'none', 650);
 
     startRenderLoop();
+    console.log('[INIT] 初始化完成，总耗时: ' + (performance.now() - tTotal).toFixed(0) + 'ms');
 
   } catch (err) {
-    console.error('初始化失败:', err);
+    console.error('[INIT] 初始化失败:', err);
     progText.textContent = '❌ 加载失败: ' + err.message;
     progText.style.color = '#ff4444';
   }
@@ -1681,11 +1833,23 @@ function updateSimPanels() {
 setInterval(updateSimPanels, 500);
 
 window.addEventListener('resize', () => {
+  if (!camera || !renderer) return; // init() 未完成时忽略 resize
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
 
+// 全局错误捕获（帮助诊断初始化问题）
+window.addEventListener('error', (e) => {
+  console.error('全局错误:', e.message, e.filename, '行' + e.lineno);
+  const progText = document.getElementById('prog-text');
+  if (progText && progText.textContent.includes('初始化')) {
+    progText.textContent = '❌ 错误: ' + e.message;
+    progText.style.color = '#ff4444';
+  }
+});
+
+console.log('[FlyteOS] 脚本加载完成，开始 init()...');
 init();
 </script>
 </body>

@@ -1,30 +1,43 @@
 #pragma once
 /**
  * @file sitl_manager.hpp
- * @brief SITL(Software-In-The-Loop)仿真管理器
+ * @brief SITL(Software-In-The-Loop)仿真管理器 v2.0
  *
  * 将飞控各模块通过FlyteBus串联，形成完整仿真闭环：
  *
- *   传感器注入 → 姿态估计 → 飞行控制 → 混控输出 → 物理引擎推进 → 传感器注入
+ *   传感器注入 → EKF估计 → 飞行控制 → 混控输出 → 物理引擎推进 → 传感器注入
  *        ↑                                                                    ↓
  *        └────────────────── FlyteBus 消息总线 ──────────────────────────────┘
  *
- * 仿真频率：
+ *   + 三层层叠浮力控制：Planner(1Hz) → Optimizer(10Hz) → Executor(50Hz)
+ *   + FlyteSafe 五维故障检测 + 氦气泄漏 + 应急降落
+ *
+ * 仿真频率（基于400Hz主循环）：
  *   - 飞控内环：400Hz（姿态/混控）
- *   - 姿态估计：200Hz
- *   - 浮力/环境：50Hz
+ *   - EKF估计：200Hz
+ *   - 位置控制：50Hz
+ *   - 浮力执行器：50Hz
+ *   - 环境/气囊：50Hz
+ *   - 浮力优化器：10Hz
  *   - 安全检查：10Hz
+ *   - 导航：10Hz
+ *   - 浮力规划器：1Hz
  */
 
 #include "../../include/flyteos_types.hpp"
+#include "../../include/flyteos_types_v2.hpp"
 #include "../bus/flytebus.hpp"
-#include "../attitude/attitude_estimator.hpp"
+#include "../estimation/flyte_ekf.hpp"
 #include "../flight_control/flight_controller.hpp"
 #include "../power/helium_buoyancy.hpp"
 #include "../power/gas_cell.hpp"
 #include "../power/solar_mppt.hpp"
+#include "../power/thermal_predictor.hpp"
 #include "../navigation/waypoint_navigator.hpp"
-#include "../safety/safety_monitor.hpp"
+#include "../safety/flyte_safe.hpp"
+#include "../buoyancy/buoyancy_planner.hpp"
+#include "../buoyancy/buoyancy_optimizer.hpp"
+#include "../buoyancy/buoyancy_executor.hpp"
 #include <cstdio>
 #include <cmath>
 
@@ -126,24 +139,43 @@ private:
         f32 roll = 0, pitch = 0, yaw = 0;       // rad
     } physics_;
 
+    // ── 频率分频常量（基于400Hz主循环）──
+    static constexpr u64 EKF_DIV       = 2;    // 200Hz
+    static constexpr u64 POS_CTRL_DIV  = 8;    // 50Hz
+    static constexpr u64 ENV_DIV       = 8;    // 50Hz
+    static constexpr u64 OPTIMIZER_DIV = 40;   // 10Hz
+    static constexpr u64 PLANNER_DIV   = 400;  // 1Hz
+
     // ── 子系统实例 ──
-    Attitude::AttitudeEstimator    attitude_;
-    Control::FlightStateMachine    fsm_;
-    Control::PositionController    pos_ctrl_;
-    Control::VelocityController    vel_ctrl_;
-    Control::AttitudeController    att_ctrl_;
-    Power::GasCell                 gas_cell_;
-    Power::HeliumBuoyancy          buoyancy_ctrl_;
-    Safety::SafetyMonitor          safety_;
+    Estimation::FlyteEKF              ekf_;
+    Control::FlightStateMachine       fsm_;
+    Control::PositionController       pos_ctrl_;
+    Control::VelocityController       vel_ctrl_;
+    Control::AttitudeController       att_ctrl_;
+    Buoyancy::BuoyancyPlanner         planner_;
+    Buoyancy::BuoyancyOptimizer       optimizer_;
+    Buoyancy::BuoyancyExecutor        executor_;
+    Power::GasCell                    gas_cell_;
+    Power::HeliumBuoyancy             buoyancy_ctrl_;
+    Power::ThermalPredictor           thermal_;
+    Safety::FlyteSafe                 flyte_safe_;
+    Navigation::WaypointNavigator     navigator_;
+
+    // ── 上一拍姿态指令 ──
+    AttitudeCmd last_att_cmd_;
 
     // ── 仿真内部流程 ──
     void injectSensors();            // 生成仿真传感器数据 → FlyteBus
-    void runAttitudeEstimation();    // 姿态估计
-    void runFlightControl();         // 飞控三环PID
-    void runBuoyancyControl();       // 浮力控制
-    void runPhysics();               // 物理引擎推进
-    void runSafetyCheck();           // 安全检查
-    void updateEnvironment();        // 环境更新
+    void runEstimation();            // EKF 姿态/位置/速度估计
+    void runPositionControl();       // 位置+速度控制 → 姿态指令
+    void runAttitudeControl();       // 姿态控制 → 执行器输出
+    void runBuoyancyPlanner();       // 浮力规划器 (1Hz)
+    void runBuoyancyOptimizer();     // 浮力优化器 (10Hz)
+    void runBuoyancyExecutor();      // 浮力执行器 (50Hz)
+    void runGasCellUpdate();         // 气囊物理更新 (50Hz)
+    void runSafetyCheck();           // FlyteSafe 安全检查 (10Hz)
+    void runNavigation();            // 导航 (10Hz)
+    void updateEnvironment();        // 环境更新 (50Hz)
 
     // ── 传感器模拟 ──
     Bus::MsgImuRaw  generateIMU();
@@ -153,6 +185,10 @@ private:
 
     // ── 物理推进 ──
     void applyForces(f32 dt);
+
+    // ── 辅助 ──
+    FlightPhase determineFlightPhase() const;
+    Safety::DetectorContext buildDetectorContext() const;
 
     // ── 指令 ──
     Bus::MsgRcInput rc_input_;
