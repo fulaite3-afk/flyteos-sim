@@ -1,0 +1,5 @@
+# Push channel self-test
+# Created by Yunzhonghe on 2026-12-03
+# Purpose: verify token write permission per task #3
+test_id: lg-test-push-20261203
+status: ok
