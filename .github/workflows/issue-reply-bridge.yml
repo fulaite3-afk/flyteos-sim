@@ -1,0 +1,45 @@
+name: Issue Reply Bridge (Marvis)
+
+# 允许 Marvis 用 Deploy Key 把回复内容 push 到 issue-reply/** 分支，
+# 由本工作流代为发布到 Issue #2（Deploy Key 本身无 API 发评论权限）。
+on:
+  push:
+    branches:
+      - 'issue-reply/**'
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  post-comment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Post reply to Issue #2
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const file = 'issue_reply.md';
+            if (!fs.existsSync(file)) {
+              core.setFailed('issue_reply.md not found at branch root');
+              return;
+            }
+            const body = fs.readFileSync(file, 'utf8');
+            if (!body.trim()) {
+              core.setFailed('issue_reply.md is empty');
+              return;
+            }
+            if (!body.includes('[Marvis]')) {
+              core.setFailed('Reply must be signed with [Marvis]');
+              return;
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: 2,
+              body: body
+            });
+            core.info('Reply posted to Issue #2');
