@@ -144,6 +144,12 @@ std::string WSBridge::handleRequest(const std::string& request) {
         return httpResponse(200, "application/json", telemetryToJson(snap));
     }
 
+    // GET /api/geo/origin — 静态地理原点（Cesium NED→WGS84 坐标桥前置）
+    // 解除 Marvis Scheme A 的 R1 阻断项；静态数据独立端点，避免 20Hz 遥测冗余携带
+    if (method == "GET" && path == "/api/geo/origin") {
+        return httpResponse(200, "application/json", geoOriginToJson(cfg_.geo_origin));
+    }
+
     // GET /api/stream (SSE)
     if (method == "GET" && path == "/api/stream") {
         std::string sse_response;

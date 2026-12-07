@@ -15,6 +15,7 @@
  */
 
 #include "../../include/flyteos_types.hpp"
+#include "../../include/geo_origin.hpp"
 #include "../sitl/sitl_manager.hpp"
 #include <string>
 #include <thread>
@@ -38,6 +39,7 @@ public:
         int  port           = 8765;
         int  broadcast_hz   = 20;     // 遥测推送频率
         bool verbose        = false;
+        GeoOrigin geo_origin;         // 地理原点（NED↔WGS84 坐标桥）
     };
 
     explicit WSBridge(Config cfg);

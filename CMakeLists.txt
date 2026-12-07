@@ -64,10 +64,16 @@ add_executable(flyteos_sitl_test
 )
 target_link_libraries(flyteos_sitl_test flyteos_core pthread)
 
+# ── 地理原点端点测试（header-only，零外部依赖）────────────────────────
+add_executable(flyteos_geo_origin_test
+    tests/test_geo_origin.cpp
+)
+
 # 启用测试
 enable_testing()
 add_test(NAME FlightControlTest COMMAND flyteos_test)
 add_test(NAME SITLIntegrationTest COMMAND flyteos_sitl_test)
+add_test(NAME GeoOriginTest COMMAND flyteos_geo_origin_test)
 
 message(STATUS "FlyteOS v${PROJECT_VERSION} - 武汉福莱特航空科技有限公司")
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
