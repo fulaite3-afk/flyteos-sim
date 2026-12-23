@@ -1,0 +1,323 @@
+{
+  "generated_at": "2026-12-22T10:51:57.476Z",
+  "demo_scale": 360,
+  "config": {
+    "channel_retry": [
+      30,
+      30,
+      60
+    ],
+    "ack_timeout_normal": 4,
+    "ack_timeout_urgent": 1,
+    "escalation": [
+      1,
+      2,
+      6
+    ],
+    "max_repush": 3
+  },
+  "tasks": [
+    {
+      "id": "TASK-B",
+      "title": "???? - ????",
+      "assignee": "Marvis",
+      "urgency": "normal",
+      "state": "DONE",
+      "created_at": 1797936654383,
+      "ack_due_at": 1797936694383,
+      "deliver_due_at": 1797936694383,
+      "promised_at": "??18???",
+      "need_help": "?????",
+      "acked_at": 1797936655303,
+      "done_at": 1797936660722,
+      "version": 3
+    },
+    {
+      "id": "TASK-A",
+      "title": "?????? - ?????",
+      "assignee": "QwenWork",
+      "urgency": "urgent",
+      "state": "ESCALATED",
+      "created_at": 1797936653446,
+      "ack_due_at": 1797936663446,
+      "deliver_due_at": 1797936733446,
+      "promised_at": null,
+      "need_help": null,
+      "acked_at": null,
+      "done_at": null,
+      "version": 3
+    }
+  ],
+  "events": [
+    {
+      "id": 279,
+      "task_id": "TASK-A",
+      "ts": 1797936653626,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "CREATED ? DELIVERED(????)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 280,
+      "task_id": "TASK-A",
+      "ts": 1797936653786,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[GSYS???] DELIVERED - ????",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 281,
+      "task_id": "TASK-A",
+      "ts": 1797936653962,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[Issue??] DELIVERED - ????",
+      "channel": "Issue??",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 282,
+      "task_id": "TASK-A",
+      "ts": 1797936654206,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[????WS] DELIVERED - ????",
+      "channel": "????WS",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 283,
+      "task_id": "TASK-A",
+      "ts": 1797936654294,
+      "type": "DELIVERED",
+      "level": "INFO",
+      "message": "?????,????\"??????\":??????(?? 1h)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 284,
+      "task_id": "TASK-B",
+      "ts": 1797936654527,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "CREATED ? DELIVERED(????)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 285,
+      "task_id": "TASK-B",
+      "ts": 1797936654727,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[GSYS???] DELIVERED - ????",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 286,
+      "task_id": "TASK-B",
+      "ts": 1797936654882,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[Issue??] DELIVERED - ????",
+      "channel": "Issue??",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 287,
+      "task_id": "TASK-B",
+      "ts": 1797936655037,
+      "type": "TOUCH",
+      "level": "INFO",
+      "message": "??[????WS] DELIVERED - ????",
+      "channel": "????WS",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 288,
+      "task_id": "TASK-B",
+      "ts": 1797936655103,
+      "type": "DELIVERED",
+      "level": "INFO",
+      "message": "?????,????\"??????\":??????(?? 4h)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 289,
+      "task_id": "TASK-B",
+      "ts": 1797936655172,
+      "type": "ACK_REJECTED",
+      "level": "WARN",
+      "message": "???????:??? -- ?????",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 290,
+      "task_id": "TASK-B",
+      "ts": 1797936655238,
+      "type": "ACK_REJECTED",
+      "level": "WARN",
+      "message": "???????:????? -- ?????",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 291,
+      "task_id": "TASK-B",
+      "ts": 1797936655435,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "DELIVERED ? ACKED(????:??18??? / ???=?????)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 292,
+      "task_id": "TASK-B",
+      "ts": 1797936660656,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "ACKED ? DONE(????)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 293,
+      "task_id": "TASK-A",
+      "ts": 1797936665806,
+      "type": "REMIND",
+      "level": "INFO",
+      "message": "????:??????????????????(???/???/?????)",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 294,
+      "task_id": "TASK-A",
+      "ts": 1797936665976,
+      "type": "TOUCH",
+      "level": "WARN",
+      "message": "??[GSYS???] REPUSH - ???1?(?????)",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 295,
+      "task_id": "TASK-A",
+      "ts": 1797936676083,
+      "type": "ESCALATE_CEO",
+      "level": "ALERT",
+      "message": "???? CEO ??:???????,???",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 296,
+      "task_id": "TASK-A",
+      "ts": 1797936676222,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "DELIVERED ? ESCALATED(ESCALATE_CEO)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 297,
+      "task_id": "TASK-A",
+      "ts": 1797936676471,
+      "type": "TOUCH",
+      "level": "WARN",
+      "message": "??[Issue??] REPUSH - ???2?(?????)",
+      "channel": "Issue??",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 298,
+      "task_id": "TASK-A",
+      "ts": 1797936716707,
+      "type": "ESCALATE_FOUND",
+      "level": "ALERT",
+      "message": "????:???????,?????????",
+      "channel": "GSYS???",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 299,
+      "task_id": "TASK-A",
+      "ts": 1797936717238,
+      "type": "STATE_TRANSITION",
+      "level": "INFO",
+      "message": "ESCALATED ? ESCALATED(ESCALATE_FOUND)",
+      "channel": "",
+      "actor": "SYSTEM"
+    },
+    {
+      "id": 300,
+      "task_id": "TASK-A",
+      "ts": 1797936717405,
+      "type": "TOUCH",
+      "level": "WARN",
+      "message": "??[????WS] REPUSH - ???3?(?????)",
+      "channel": "????WS",
+      "actor": "SYSTEM"
+    }
+  ],
+  "touch_logs": [
+    {
+      "id": 116,
+      "task_id": "TASK-A",
+      "ts": 1797936653698,
+      "channel": "GSYS???",
+      "result": "DELIVERED",
+      "note": "????"
+    },
+    {
+      "id": 117,
+      "task_id": "TASK-A",
+      "ts": 1797936653873,
+      "channel": "Issue??",
+      "result": "DELIVERED",
+      "note": "????"
+    },
+    {
+      "id": 118,
+      "task_id": "TASK-A",
+      "ts": 1797936654041,
+      "channel": "????WS",
+      "result": "DELIVERED",
+      "note": "????"
+    },
+    {
+      "id": 122,
+      "task_id": "TASK-A",
+      "ts": 1797936665889,
+      "channel": "GSYS???",
+      "result": "REPUSH",
+      "note": "???1?(?????)"
+    },
+    {
+      "id": 123,
+      "task_id": "TASK-A",
+      "ts": 1797936676371,
+      "channel": "Issue??",
+      "result": "REPUSH",
+      "note": "???2?(?????)"
+    },
+    {
+      "id": 124,
+      "task_id": "TASK-A",
+      "ts": 1797936717339,
+      "channel": "????WS",
+      "result": "REPUSH",
+      "note": "???3?(?????)"
+    }
+  ]
+}
