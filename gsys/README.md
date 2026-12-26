@@ -21,10 +21,10 @@ node server.js          # 默认 http://127.0.0.1:8090
 
 ```bash
 node test/gsys-test.js   # SRS 验收测试 36 项（需服务已在 8090 运行）
-node test/fr39-test.js   # FR-39 下行触达专项 10 项（独立库，require 直调）
+node test/fr39-test.js   # FR-39 下行触达专项 27 项（独立库，require 直调）
 ```
 
-当前基线：**36 PASS / 0 FAIL**，FR-39 专项 **10 PASS / 0 FAIL**。
+当前基线：**36 PASS / 0 FAIL**，FR-39 专项 **27 PASS / 0 FAIL**。
 
 ## 接口概览
 
