@@ -50,14 +50,14 @@ function check(name, cond, extra) {
   check('重大CR报备→待内部讨论', r.data.status === '待内部讨论', r.data);
   r = await req('POST', '/api/tasks', { title: '重大变更执行任务', assignee: 'QwenWork', cr_code: crCode });
   const tid2 = (await req('GET', '/api/tasks')).data.find(t => t.title === '重大变更执行任务').id;
-  await req('POST', `/api/tasks/${tid2}/action`, { action: 'ack', note: '已看到，待批复后开工' });
+  await req('POST', `/api/tasks/${tid2}/action`, { action: 'ack', note: '已看到，待批复后开工，无需帮忙' });
   r = await req('POST', `/api/tasks/${tid2}/action`, { action: 'start', note: '试图开工' });
   check('验收4: 无批复开工被硬闸门拦截', r.status === 422, r);
   r = await req('POST', `/api/crs/${crId}/approve`, { stage: 'board', decision: 'approve', note: '越级批复' });
   check('验收4: 越级审批被拦截', r.status === 409, r);
   await req('POST', `/api/crs/${crId}/approve`, { stage: 'internal', decision: 'approve', note: '内部通过' });
   await req('POST', `/api/crs/${crId}/approve`, { stage: 'ceo', decision: 'approve', note: 'CEO列席' });
-  r = await req('POST', `/api/crs/${crId}/approve`, { stage: 'board', decision: 'approve', note: '董事会批准' });
+  r = await req('POST', `/api/crs/${crId}/approve`, { stage: 'board', decision: 'approve', note: '董事会批准', board_ref: '董批-2026-001' });
   check('三级审批留痕→已批准', r.data.status === '已批准', r);
   r = await req('POST', `/api/tasks/${tid2}/action`, { action: 'start', note: '批复后开工' });
   check('批复后开工放行', r.status === 200, r);
