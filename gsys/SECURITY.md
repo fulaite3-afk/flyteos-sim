@@ -1,54 +1,56 @@
 # GSYS 安全复核清单（师傅 5 条意见 · 4 项安全复核）
 
-> 状态说明：如实记录当前实现与缺口，整改逐项进行，改一项更新一项。
+> 状态：整改进行中，已完成项打勾，未完成项如实保留。
 
 ## 1. 密钥管理
 
 **当前实现**
 - 席位密钥 `seat_key` 由 `crypto.randomBytes(16).toString('hex')` 生成
-- 存于 SQLite `seats.seat_key`，**明文存储**
-- 一人一钥：一席位一钥（同一席位多人共用一个 key）
-- 无轮换、无吊销接口
+- 读取限权：仅 `chairman/admin` 可查，且每次读取写审计
+- 存于 SQLite `seats.seat_key`
 
-**缺口**
-- [ ] 明文落盘 → 改为 `sha256(key)` 存储，仅发放时返回一次明文
-- [ ] 无轮换 → 增加 `POST /api/seats/:id/key/rotate`（旧钥立即失效）
-- [ ] 无吊销 → 增加 `DELETE /api/seats/:id/key`（席位停用）
-- [ ] 一人一钥未落实 → 增加 `members` 表，按人发钥，席位绑定
+**整改状态**
+- [x] 密钥轮换：`POST /api/seats/:id/key/rotate`（旧钥立即失效，审计留痕）
+- [x] 密钥吊销：`DELETE /api/seats/:id/key`（清空密钥 + 席位 status=offline，审计留痕）
+- [x] 读取限权：仅 chairman/admin，审计留痕
+- [ ] 明文落盘 → 改为 `sha256(key)` 存储（评估中：需兼容 `GET /api/seats/:id/key` 明文返回的验收契约，方案为「存哈希 + 发放时一次性返回明文 + 管理员查询走 rotate 重发」）
+- [ ] 一人一钥：增加 `members` 表按人发钥（席位绑定，跨席防冒充）
 
 ## 2. CR 批复凭据真伪
 
-**当前实现**
-- `POST /api/crs/:id/approve` 只校验 `stage` 与 `decision='approve'`，靠 API 调用
-- 任何有 `manager/chairman/admin` 角色的会话都能批准，无批复凭据验证
-
-**缺口**
-- [ ] 董事会/CEO 批准必须附 `board_ref`（批复文号或批复文件哈希），非空才可批准
-- [ ] 批复凭据写入审计（audit_log），可追溯
-- [ ] 非董事会阶段不得越级批准
+**整改状态**
+- [x] 董事会批准强制 `board_ref`（批复文号/批复文件哈希），非空才可批准，否则 422 拦截
+- [x] 批复凭据写入 crs.board_ref + 审计留痕
+- [x] 越级审批拦截（须 internal→ceo→board 逐级，已有）
 
 ## 3. 审计 only-append 层次
 
-**当前实现**
-- `audit_log` 表只由应用层 `log()` 写入，代码中无 UPDATE/DELETE
-- **无数据库级约束**：直连 SQLite 可篡改/删除审计记录
-
-**缺口**
-- [ ] 增加数据库触发器：`audit_log` 禁止 UPDATE / DELETE（`RAISE(ABORT)`）
-- [ ] 审计表加哈希链（每条记录含上一条哈希），可验证完整性
+**整改状态**
+- [x] 数据库触发器 `audit_no_update` / `audit_no_delete`：`audit_log` 禁止 UPDATE/DELETE（`RAISE(ABORT)`）
+- [ ] 哈希链（每条记录含上一条哈希）——增强项，评估中
 
 ## 4. 空黑名单告警
 
-**当前实现**
-- 保密扫描词表 `FORBIDDEN_WORDS` 为 6 个硬编码词（考核化用语）
-- 地名黑名单未配置（师傅 12-16 口径：待董事长配置真实地名/IP/坐标/凭据）
-- **启动时黑名单为空无告警**，等于零防护而不自知
+**整改状态**
+- [x] 地名/IP/坐标黑名单支持 `GSYS_GEO_BLACKLIST`（逗号分隔）或 `GSYS_GEO_BLACKLIST_FILE`（文件）
+- [x] 启动时检测：黑名单为空输出醒目 ASCII 告警 + 审计记录「安全告警」
+- [x] `secretScan` 覆盖黑名单匹配（任务/帖子/纪要全通道共用）
 
-**缺口**
-- [ ] 地名/IP/坐标黑名单支持环境变量或配置文件加载（`GSYS_GEO_BLACKLIST`）
-- [ ] 启动时检测黑名单：为空则输出醒目告警（ASCII 框 + 日志）
-- [ ] 保密扫描覆盖任务/帖子/纪要全通道
+## FR-39 参数（师傅 12-18 拍板，已定死）
 
-## 整改节奏
+- [x] 回执阈值：普通 4h / 紧急 1h（任务级 `priority` 区分）
+- [x] 重推间隔：30/30/60 分钟、上限 3 次（`next_repush_at` 控制节奏，30 分钟内去重）
+- [x] 升级梯度：T+2×阈值 → 标红推 CEO；T+6×阈值 → 兜底找回董事长
+- [x] 回执三要素：已看到 / 何时交 / 要不要帮忙，缺一即 422 拦截（`ackTriplet`）
 
-每完成一项：本地重跑 36+10 测试 → 更新本文件勾选 → 提交仓库 → 回帖师傅。
+## 验证基线
+
+- 验收测试 `test/gsys-test.js`：**36 PASS / 0 FAIL**
+- FR-39 专项 `test/fr39-test.js`：**27 PASS / 0 FAIL**（含重推间隔去重、上限、2×/6×升级、三要素、审计触发器）
+
+## 待办
+
+- [ ] Nikon 独立测试（我提供清单，请师傅安排 Nikon 独立跑）
+- [ ] 明文密钥 → 哈希存储改造（与验收契约兼容方案确认后实施）
+- [ ] 一人一钥 members 表
+- [ ] 审计哈希链
