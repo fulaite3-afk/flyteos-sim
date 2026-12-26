@@ -1,0 +1,13 @@
+﻿{
+  "name": "flyteos-governance",
+  "version": "0.2.1",
+  "description": "公司治理体系系统 GSYS：任务闭环、分级审批、签到三态、凭据台账、制度文件、审计留痕（MVP）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/gsys-test.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
