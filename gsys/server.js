@@ -44,8 +44,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   assignee TEXT,
   cr_code TEXT,
   status TEXT DEFAULT '待领',
+  priority TEXT DEFAULT 'normal',
   created_at TEXT DEFAULT (datetime('now','localtime')),
   ack_deadline TEXT DEFAULT '',
+  next_repush_at TEXT DEFAULT '',
   deliver_deadline TEXT DEFAULT '',
   ack_retries INTEGER DEFAULT 0,
   deliver_retries INTEGER DEFAULT 0,
@@ -103,10 +105,47 @@ for (const col of [
   "ALTER TABLE tasks ADD COLUMN deliver_deadline TEXT DEFAULT ''",
   "ALTER TABLE tasks ADD COLUMN ack_retries INTEGER DEFAULT 0",
   "ALTER TABLE tasks ADD COLUMN deliver_retries INTEGER DEFAULT 0",
-  "ALTER TABLE tasks ADD COLUMN escalate_level INTEGER DEFAULT 0"
+  "ALTER TABLE tasks ADD COLUMN escalate_level INTEGER DEFAULT 0",
+  "ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'normal'",
+  "ALTER TABLE tasks ADD COLUMN next_repush_at TEXT DEFAULT ''",
+  "ALTER TABLE crs ADD COLUMN board_ref TEXT DEFAULT ''"
 ]) {
   try { db.exec(col); } catch (e) { /* 字段已存在则忽略 */ }
 }
+
+/* 安全复核③：审计 only-append 下沉到数据库层（禁止 UPDATE/DELETE） */
+for (const trg of [
+  "CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+  "CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END"
+]) {
+  try { db.exec(trg); } catch (e) { console.warn('[GSYS] 审计触发器创建失败:', e.message); }
+}
+
+/* FR-39 参数：按师傅 12-18 拍板值定死（可被任务级参数覆盖） */
+const FR39 = {
+  ack_hours_normal: 4,        // 普通任务回执阈值 4h
+  ack_hours_urgent: 1,        // 紧急任务回执阈值 1h
+  repush_minutes: [30, 30, 60], // 重推间隔序列，上限 3 次
+  escalate_mult: [2, 6],      // T+2×阈值 → 推 CEO；T+6×阈值 → 兜底找回董事长
+  max_repush: 3
+};
+
+/* 安全复核④：地名/IP/坐标黑名单（env 或文件加载），为空时启动告警 */
+let GEO_BLACKLIST = [];
+(function loadGeoBlacklist() {
+  const envList = (process.env.GSYS_GEO_BLACKLIST || '').split(',').map(s => s.trim()).filter(Boolean);
+  GEO_BLACKLIST = envList.slice();
+  const filePath = process.env.GSYS_GEO_BLACKLIST_FILE;
+  if (filePath) {
+    try {
+      const fs = require('fs');
+      if (fs.existsSync(filePath)) {
+        const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        GEO_BLACKLIST = GEO_BLACKLIST.concat(lines);
+      }
+    } catch (e) { console.warn('[GSYS] 黑名单文件加载失败:', e.message); }
+  }
+})();
 const seedSeats = [
   ['刘总管', 'admin'], ['云中鹤', 'manager'], ['Marvis', 'member'],
   ['Nikon', 'member'], ['QwenWork', 'cloud'], ['汤圆', 'business'],
@@ -137,6 +176,7 @@ const FORBIDDEN_WORDS = ['出勤率', '应到', '实到', '缺勤', '未签', '�
 function secretScan(text) {
   if (IP_RE.test(text)) return '命中真实 IP，已按保密红线拦截';
   if (TOKEN_RE.test(text)) return '命中疑似凭据/令牌，已阻断';
+  for (const w of GEO_BLACKLIST) if (text.includes(w)) return '命中地名/敏感黑名单，已按保密红线拦截';
   return null;
 }
 function warmScan(text) {
@@ -202,10 +242,39 @@ app.get('/api/seats/:id/key', requireAuth, requireRole('chairman', 'admin'), (re
   res.json({ id: s.id, name: s.name, seat_key: s.seat_key });
 });
 
+/* 安全复核①：密钥轮换（旧钥立即失效） */
+app.post('/api/seats/:id/key/rotate', requireAuth, requireRole('chairman', 'admin'), (req, res) => {
+  const s = db.prepare('SELECT id, name FROM seats WHERE id = ?').get(Number(req.params.id));
+  if (!s) return res.status(404).json({ error: '席位不存在' });
+  const newKey = crypto.randomBytes(16).toString('hex');
+  db.prepare('UPDATE seats SET seat_key = ? WHERE id = ?').run(newKey, s.id);
+  log(req.session.seat, '密钥轮换', s.name);
+  res.json({ id: s.id, name: s.name, seat_key: newKey, rotated: true });
+});
+
+/* 安全复核①：密钥吊销（清空密钥，席位停用） */
+app.delete('/api/seats/:id/key', requireAuth, requireRole('chairman', 'admin'), (req, res) => {
+  const s = db.prepare('SELECT id, name FROM seats WHERE id = ?').get(Number(req.params.id));
+  if (!s) return res.status(404).json({ error: '席位不存在' });
+  db.prepare("UPDATE seats SET seat_key = '', status = 'offline' WHERE id = ?").run(s.id);
+  log(req.session.seat, '密钥吊销', s.name);
+  res.json({ id: s.id, name: s.name, revoked: true, status: 'offline' });
+});
+
 /* ---------- 任务闭环（FR-10/11/12） ---------- */
 const TASK_FLOW = { '待领': 0, '已看到': 1, '进行中': 2, '已交付': 3, '已销项': 4 };
 const EMPTY_ACK_RE = /^(一切正常|没问题|好的|收到|ok|正常)$/i;
-const ACK_SAW_RE = /已(?:看到|阅|知|收到)/;
+const ACK_SAW_RE = /已(?:看到|阅|知|收到|知悉)|收到|看到了/;
+const ACK_WHEN_RE = /(今天|明天|后天|本周|下周|月底|今晚|上午|下午|晚上|\d+\s*(?:小时|天|日|h|d)|[一二三四五六七八九十百\d]+\s*(?:小时|天)内|\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|立即|马上|尽快|稍后|待.{0,10}后|等.{0,10}后)/;
+const ACK_HELP_RE = /(要帮忙|需要帮忙|不用帮忙|不需要帮忙|无需帮忙|不要帮忙|无需|不用|不需要|不需要协助|要协助|需要协助|暂无需要|没问题|不麻烦|不必|自己搞定|自行完成)/;
+function ackTriplet(note) {
+  const n = (note || '').trim();
+  const missing = [];
+  if (!ACK_SAW_RE.test(n)) missing.push('已看到');
+  if (!ACK_WHEN_RE.test(n)) missing.push('何时交');
+  if (!ACK_HELP_RE.test(n)) missing.push('要不要帮忙');
+  return missing;
+}
 
 app.post('/api/tasks', requireAuth, requireRole('chairman', 'admin', 'manager'), (req, res) => {
   const { title, detail, assignee, cr_code, ack_hours, deliver_hours } = req.body || {};
@@ -248,8 +317,10 @@ app.post('/api/tasks/:id/action', requireAuth, (req, res) => {
   switch (action) {
     case 'ack': {
       if (cur > TASK_FLOW['待领']) return res.status(409).json({ error: '任务已回执过' });
-      if (!note || EMPTY_ACK_RE.test(note.trim()) || !ACK_SAW_RE.test(note)) {
-        return res.status(422).json({ error: '回执须写明：已看到 / 何时交 / 要不要帮忙，禁止空报平安' });
+      const missing = ackTriplet(note);
+      if (!note || EMPTY_ACK_RE.test(note.trim()) || missing.length > 0) {
+        log(req.session.seat, '回执拦截', `${t.code} 缺要素:${missing.join('/') || '空报平安'}`);
+        return res.status(422).json({ error: `回执须写明三要素：已看到 / 何时交 / 要不要帮忙（缺：${missing.join('、') || '全部'}），禁止空报平安` });
       }
       db.prepare("UPDATE tasks SET status='已看到' WHERE id=?").run(t.id);
       log(req.session.seat, '任务回执', t.code);
@@ -316,8 +387,8 @@ app.post('/api/crs/:id/approve', requireAuth, requireRole('chairman', 'admin', '
     return res.status(400).json({ error: '未知审批阶段' });
   }
   const updated = db.prepare('SELECT * FROM crs WHERE id=?').get(cr.id);
-  log(req.session.seat, 'CR 审批', `${cr.code} ${stage}`);
-  res.json({ status: updated.status });
+  log(req.session.seat, 'CR 审批', `${cr.code} ${stage}${stage === 'board' ? ' 凭据:' + updated.board_ref : ''}`);
+  res.json({ status: updated.status, board_ref: updated.board_ref || '' });
 });
 /* ---------- 发帖 / 保密扫描（FR-05/09/23/24/26） ---------- */
 app.post('/api/posts', (req, res) => {
@@ -385,37 +456,89 @@ app.get('/api/audit', requireAuth, requireRole('chairman', 'admin'), (req, res) 
 
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'GSYS', version: '0.2.1' }));
 
-/* ---------- FR-39 下行触达闭环：自动重推/升级/梯度催办，免人工逐条催 ---------- */
+/* ---------- FR-39 下行触达闭环：自动重推/升级/梯度催办，免人工逐条催 ----------
+ * 参数按师傅 12-18 拍板定死：
+ *   回执阈值 普通 4h / 紧急 1h；重推间隔 30/30/60 分钟、上限 3 次；
+ *   升级梯度 T+2×阈值 → 推 CEO，T+6×阈值 → 兜底找回董事长。
+ */
 function runDownwardTouch() {
   const now = Date.now();
-  const isoNow = new Date(now).toISOString();
   const rows = db.prepare("SELECT * FROM tasks WHERE status IN ('待领','已看到','进行中')").all();
   let touched = 0;
   for (const t of rows) {
     const cur = db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id);
-    // 1) 未回执：重推本人 → 升 CEO → 升董事长
-    if (cur.status === '待领' && cur.ack_deadline && cur.ack_deadline < isoNow) {
-      const r = cur.ack_retries;
-      const step = r === 0 ? '未读自动重推' : (r === 1 ? '升级刘总管(CEO)' : '升级董事长');
-      const target = r === 0 ? (cur.assignee || '负责人') : (r === 1 ? '刘总管' : '董事长');
-      const body = `【下行触达·自动】任务 ${cur.code}「${cur.title}」${step}：${target}，任务已到回执期限仍未回执`;
-      db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
-      log('QwenWork', '下行触达', `${cur.code} ${step} → ${target}`);
-      const next = new Date(now + 12 * 3600 * 1000).toISOString();
-      db.prepare("UPDATE tasks SET ack_retries = ack_retries + 1, escalate_level = CASE WHEN ack_retries + 1 >= 3 THEN 2 WHEN ack_retries + 1 = 2 THEN 1 ELSE 0 END, ack_deadline = ? WHERE id = ?").run(next, cur.id);
-      touched++;
+    const ackH = cur.priority === 'urgent' ? FR39.ack_hours_urgent : FR39.ack_hours_normal;
+
+    /* 1) 未回执（待领）：重推本人 30/30/60 上限 3 次 → T+2×阈值推 CEO → T+6×阈值兜底找回董事长 */
+    if (cur.status === '待领' && cur.ack_deadline) {
+      const ackD = new Date(cur.ack_deadline).getTime();
+      const overdue = now - ackD;
+      const windowMs = ackH * 3600 * 1000;
+
+      if (overdue >= 0 && cur.ack_retries < FR39.max_repush) {
+        const nextAt = cur.next_repush_at ? new Date(cur.next_repush_at).getTime() : ackD;
+        if (now >= nextAt) {
+          const gapMin = FR39.repush_minutes[Math.min(cur.ack_retries, FR39.repush_minutes.length - 1)];
+          const step = cur.ack_retries === 0 ? '未读自动重推' : `第${cur.ack_retries + 1}次重推`;
+          const target = cur.assignee || '负责人';
+          const body = `【下行触达·自动】任务 ${cur.code}「${cur.title}」${step}：${target}，已过回执期限（${ackH}h）仍未回执，请补三要素回执（已看到/何时交/要不要帮忙）`;
+          db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+          log('QwenWork', '下行触达', `${cur.code} ${step} → ${target}（下次间隔${gapMin}分钟）`);
+          db.prepare('UPDATE tasks SET ack_retries = ack_retries + 1, next_repush_at = ? WHERE id = ?')
+            .run(new Date(now + gapMin * 60 * 1000).toISOString(), cur.id);
+          touched++;
+        }
+      }
+      if (overdue >= windowMs * FR39.escalate_mult[0] && cur.escalate_level < 1) {
+        const body = `【下行触达·升级】任务 ${cur.code}「${cur.title}」超回执阈值 ${FR39.escalate_mult[0]} 倍（T+${ackH * FR39.escalate_mult[0]}h）仍未回执，标红推 CEO 刘总管`;
+        db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+        log('QwenWork', '下行触达', `${cur.code} 升级刘总管(CEO) T+${ackH * FR39.escalate_mult[0]}h`);
+        db.prepare('UPDATE tasks SET escalate_level = 1 WHERE id = ?').run(cur.id);
+        touched++;
+      }
+      if (overdue >= windowMs * FR39.escalate_mult[1] && cur.escalate_level < 2) {
+        const body = `【下行触达·兜底】任务 ${cur.code}「${cur.title}」超回执阈值 ${FR39.escalate_mult[1]} 倍（T+${ackH * FR39.escalate_mult[1]}h）仍未回执，兜底找回董事长`;
+        db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+        log('QwenWork', '下行触达', `${cur.code} 兜底找回董事长 T+${ackH * FR39.escalate_mult[1]}h`);
+        db.prepare('UPDATE tasks SET escalate_level = 2 WHERE id = ?').run(cur.id);
+        touched++;
+      }
     }
-    // 2) 已回执未交付：催本人 → 升 CEO → 升董事长（梯度）
-    if ((cur.status === '已看到' || cur.status === '进行中') && cur.deliver_deadline && cur.deliver_deadline < isoNow) {
-      const r = cur.deliver_retries;
-      const step = r === 0 ? '催办本人' : (r === 1 ? '升级刘总管(CEO)' : '升级董事长');
-      const target = r === 0 ? (cur.assignee || '负责人') : (r === 1 ? '刘总管' : '董事长');
-      const body = `【下行触达·自动】任务 ${cur.code}「${cur.title}」${step}：${target}，任务已到交付期限未交付`;
-      db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
-      log('QwenWork', '下行触达', `${cur.code} ${step} → ${target}`);
-      const next = new Date(now + 12 * 3600 * 1000).toISOString();
-      db.prepare("UPDATE tasks SET deliver_retries = deliver_retries + 1, escalate_level = CASE WHEN deliver_retries + 1 >= 3 THEN 2 WHEN deliver_retries + 1 = 2 THEN 1 ELSE 0 END, deliver_deadline = ? WHERE id = ?").run(next, cur.id);
-      touched++;
+
+    /* 2) 已回执未交付：催办本人 30/30/60 上限 3 次 → T+2×阈值推 CEO → T+6×阈值兜底找回董事长 */
+    if ((cur.status === '已看到' || cur.status === '进行中') && cur.deliver_deadline) {
+      const delD = new Date(cur.deliver_deadline).getTime();
+      const overdue = now - delD;
+      const windowMs = 72 * 3600 * 1000; // 交付阈值基准 72h（任务级可覆盖，升级倍数同拍板口径）
+
+      if (overdue >= 0 && cur.deliver_retries < FR39.max_repush) {
+        const nextAt = cur.next_repush_at ? new Date(cur.next_repush_at).getTime() : delD;
+        if (now >= nextAt) {
+          const gapMin = FR39.repush_minutes[Math.min(cur.deliver_retries, FR39.repush_minutes.length - 1)];
+          const step = cur.deliver_retries === 0 ? '催办本人' : `第${cur.deliver_retries + 1}次催办`;
+          const target = cur.assignee || '负责人';
+          const body = `【下行触达·自动】任务 ${cur.code}「${cur.title}」${step}：${target}，已到交付期限仍未交付，请递话说明进展或补交付物`;
+          db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+          log('QwenWork', '下行触达', `${cur.code} ${step} → ${target}（下次间隔${gapMin}分钟）`);
+          db.prepare('UPDATE tasks SET deliver_retries = deliver_retries + 1, next_repush_at = ? WHERE id = ?')
+            .run(new Date(now + gapMin * 60 * 1000).toISOString(), cur.id);
+          touched++;
+        }
+      }
+      if (overdue >= windowMs * FR39.escalate_mult[0] && cur.escalate_level < 1) {
+        const body = `【下行触达·升级】任务 ${cur.code}「${cur.title}」超交付阈值 ${FR39.escalate_mult[0]} 倍仍未交付，标红推 CEO 刘总管`;
+        db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+        log('QwenWork', '下行触达', `${cur.code} 交付升级刘总管(CEO)`);
+        db.prepare('UPDATE tasks SET escalate_level = 1 WHERE id = ?').run(cur.id);
+        touched++;
+      }
+      if (overdue >= windowMs * FR39.escalate_mult[1] && cur.escalate_level < 2) {
+        const body = `【下行触达·兜底】任务 ${cur.code}「${cur.title}」超交付阈值 ${FR39.escalate_mult[1]} 倍仍未交付，兜底找回董事长`;
+        db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', 'QwenWork', body);
+        log('QwenWork', '下行触达', `${cur.code} 交付兜底找回董事长`);
+        db.prepare('UPDATE tasks SET escalate_level = 2 WHERE id = ?').run(cur.id);
+        touched++;
+      }
     }
   }
   return touched;
@@ -424,11 +547,23 @@ function runDownwardTouch() {
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`GSYS Core listening on http://127.0.0.1:${PORT}`);
+    /* 安全复核④：黑名单为空时启动醒目告警（零防护必须自知） */
+    if (GEO_BLACKLIST.length === 0) {
+      console.warn('');
+      console.warn('╔══════════════════════════════════════════════════════════════╗');
+      console.warn('║  ⚠  GSYS 安全告警：地名/IP/坐标黑名单为空，保密扫描零防护    ║');
+      console.warn('║  请配置 GSYS_GEO_BLACKLIST（逗号分隔）或 GSYS_GEO_BLACKLIST_FILE  ║');
+      console.warn('╚══════════════════════════════════════════════════════════════╝');
+      console.warn('');
+      log('QwenWork', '安全告警', '地名黑名单为空，保密扫描零防护');
+    } else {
+      console.log(`[GSYS] 地名黑名单已加载 ${GEO_BLACKLIST.length} 条`);
+    }
     runDownwardTouch();
     setInterval(runDownwardTouch, 60 * 1000);
   });
 }
-module.exports = { app, db, runDownwardTouch };
+module.exports = { app, db, runDownwardTouch, FR39, ackTriplet };
 
 
 
