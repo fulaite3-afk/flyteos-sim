@@ -8,7 +8,7 @@
 
 - 代码：PR #32 分支 `feature/gsys-p0-mvp`，路径 `gsys/`
   https://github.com/fulaite3-afk/flyteos-sim/pull/32
-- 环境：Node.js 24+（内置 node:sqlite，零外部依赖）
+- 环境：Node.js 24+（内置 node:sqlite）+ Express ^4.19.2（唯一 npm 依赖，需 npm install）
 
 ## 二、独立环境准备
 
@@ -73,5 +73,7 @@ node server.js
 
 ## 七、QwenWork 自测基线（仅供参考，不代替 Nikon 独立测试）
 
-- `node test/gsys-test.js`：36 PASS / 0 FAIL
+- `node test/gsys-test.js`：36 PASS / 0 FAIL（自包含临时库+随机端口）
 - `node test/fr39-test.js`：27 PASS / 0 FAIL
+- `node test/security-test.js`：59 PASS / 0 FAIL（12-27 安全整改专项，含 FR-39 三条补充）
+- 注：F4 自动触达审计现已统一记为系统席位 `GSYS系统`（不再写死 QwenWork）。

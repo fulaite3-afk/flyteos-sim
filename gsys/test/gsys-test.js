@@ -1,11 +1,28 @@
 'use strict';
-/* GSYS MVP 验收测试（对应 SRS 第八节） */
-const BASE = 'http://127.0.0.1:8090';
+/* GSYS MVP 验收测试（对应 SRS 第八节）
+ * 自包含：临时库 + 随机端口；已适配 S2 首登强制改密、S3 密钥轮换换发、L2 CSRF、签到鉴权
+ */
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const testDb = path.join(os.tmpdir(), `gsys-accept-test-${process.pid}.db`);
+if (fs.existsSync(testDb)) fs.unlinkSync(testDb);
+process.env.GSYS_DB = testDb;
+const { app, db } = require('../server.js');
+
+let BASE = '';
 let cookie = '';
+let csrf = '';
 let pass = 0, fail = 0;
-async function req(method, path, body, headers = {}) {
-  const res = await fetch(BASE + path, { method, headers: { 'Content-Type': 'application/json', cookie, ...headers }, body: body ? JSON.stringify(body) : undefined });
-  const sc = res.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0];
+async function req(method, p, body, headers = {}) {
+  const h = { 'Content-Type': 'application/json', cookie, ...headers };
+  if (csrf && !('X-Seat-Key' in headers)) h['X-CSRF-Token'] = csrf;
+  const res = await fetch(BASE + p, { method, headers: h, body: body ? JSON.stringify(body) : undefined });
+  const sc = res.headers.get('set-cookie');
+  if (sc) {
+    const c = sc.split(';')[0];
+    if (c && !c.endsWith('=')) cookie = c;
+  }
   let data = null; try { data = await res.json(); } catch {}
   return { status: res.status, data };
 }
@@ -14,16 +31,26 @@ function check(name, cond, extra) {
   else { fail++; console.log('FAIL', name, extra ? JSON.stringify(extra).slice(0, 200) : ''); }
 }
 (async () => {
-  // 登录（董事长）
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  BASE = `http://127.0.0.1:${server.address().port}`;
+
+  // 登录（董事长）：初始口令登录后必须改密（S2）
   let r = await req('POST', '/api/login', { username: 'dongshizhang', password: 'Flyteos@2026' });
-  check('董事长登录', r.status === 200, r.data);
+  csrf = r.data && r.data.csrfToken;
+  check('董事长登录', r.status === 200 && r.data.must_change_password === true, r.data);
+  // 首登改密（原口令 → 强口令；改密后旧会话失效并换发新 csrfToken）
+  r = await req('POST', '/api/change-password', { old_password: 'Flyteos@2026', new_password: 'Gsys@2026#Test1' });
+  if (r.data && r.data.csrfToken) csrf = r.data.csrfToken;
   r = await req('GET', '/api/me');
-  check('身份=chairman', r.data.role === 'chairman', r.data);
+  check('身份=chairman', r.data.role === 'chairman' && r.data.must_change_password === false, r.data);
 
   // 验收1：席位建档
   r = await req('GET', '/api/seats');
   check('验收1: 7+1席位建档', r.data.length >= 8, r.data.length);
   const qw = r.data.find(s => s.name === 'QwenWork');
+  // S3：席位密钥仅通过轮换换发一次性明文（不再可取回）
+  const rotateRes = await req('POST', `/api/seats/${qw.id}/key/rotate`, {});
+  const key = rotateRes.data && rotateRes.data.seat_key;
 
   // 验收2：四步闭环 + 跳步拦截 + 空报平安拦截
   r = await req('POST', '/api/tasks', { title: '验收测试任务', detail: '测试四步闭环', assignee: 'QwenWork' });
@@ -72,12 +99,13 @@ function check(name, cond, extra) {
   r = await req('POST', '/api/posts', { lane: '签到递话', body: '第1台运行正常，代号制合规' });
   check('代号制内容放行', r.status === 200, r);
 
-  // 验收2/三态：有在办任务禁止空报平安（tid2 进行中）
-  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '18:00', state: 3, note: '一切正常' });
+  // 验收2/三态：有在办任务禁止空报平安（tid2 进行中）；签到须认证（用 QwenWork 席位密钥）
+  const asQw = { cookie: '', 'X-Seat-Key': key };
+  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '18:00', state: 3, note: '一切正常' }, asQw);
   check('验收2: 有在办任务空报平安被拦截', r.status === 422, r);
-  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '18:00', state: 2, note: '在办重大变更任务，进展顺利' });
+  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '18:00', state: 2, note: '在办重大变更任务，进展顺利' }, asQw);
   check('递话态成功', r.status === 200, r);
-  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '12:00', state: 3, note: '出勤率正常' });
+  r = await req('POST', '/api/checkins', { seat: 'QwenWork', slot: '12:00', state: 3, note: '出勤率正常' }, asQw);
   check('温情口径: 考核化词被拦截', r.status === 422, r);
 
   // 验收：纪要禁虚构
@@ -88,15 +116,13 @@ function check(name, cond, extra) {
   r = await req('POST', '/api/minutes', { title: 'GSYS验收会', meeting_date: '2026-12-15', source_ref: '本测试记录', content: '据实记录：MVP验收测试通过。' });
   check('合规纪要入库', r.status === 200, r);
 
-  // 验收1：席位密钥免账号接入
-  r = await req('GET', `/api/seats/${qw.id}/key`);
-  const key = r.data.seat_key;
-  check('席位密钥可取(管理席)', !!key);
-  r = await req('POST', '/api/posts', { lane: '签到递话', body: '首条自主报到：席位密钥接入成功' }, { cookie: '', 'X-Seat-Key': key });
+  // 验收1：席位密钥（轮换一次性换发）免账号接入
+  check('席位密钥轮换换发(管理席一次性)', rotateRes.status === 200 && !!key && rotateRes.data.one_time_display === true, rotateRes.data);
+  r = await req('POST', '/api/posts', { lane: '签到递话', body: '首条自主报到：席位密钥接入成功' }, asQw);
   check('验收1: 席位密钥免账号发帖', r.status === 200, r);
-  r = await req('POST', '/api/posts', { lane: '签到递话', seat: '刘总管', body: '冒充他人' }, { cookie: '', 'X-Seat-Key': key });
+  r = await req('POST', '/api/posts', { lane: '签到递话', seat: '刘总管', body: '冒充他人' }, asQw);
   check('席位密钥不能冒充他人', r.status === 403, r);
-  r = await req('GET', '/api/seats', null, { cookie: '', 'X-Seat-Key': key });
+  r = await req('GET', '/api/seats', null, asQw);
   check('席位密钥看不到他人密钥', !r.data.some(s => s.seat_key), r.data && r.data[0]);
 
   // 验收6：审计 + 一屏
@@ -111,12 +137,17 @@ function check(name, cond, extra) {
   r = await req('GET', '/api/export?format=md');
   check('验收7: Markdown导出', r.status === 200);
   r = await req('POST', '/api/backup', {});
+  const backupFile = r.data && r.data.file;
   check('验收7: 手动备份', r.status === 200, r.data);
+  if (backupFile) { try { fs.unlinkSync(backupFile); } catch (e) {} }
 
   // 检索
   r = await req('GET', '/api/search?q=' + encodeURIComponent('硬闸门'));
   check('全文检索可用', r.status === 200);
 
   console.log(`\n结果: ${pass} 通过, ${fail} 失败`);
+  try { server.close(); } catch (e) {}
+  try { db.close(); } catch (e) {}
+  try { fs.unlinkSync(testDb); } catch (e) {}
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('测试异常', e); process.exit(2); });

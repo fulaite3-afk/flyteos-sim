@@ -5,7 +5,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/gsys-test.js"
+    "test": "node test/gsys-test.js && node test/fr39-test.js && node test/security-test.js",
+    "test:accept": "node test/gsys-test.js",
+    "test:fr39": "node test/fr39-test.js",
+    "test:security": "node test/security-test.js"
   },
   "dependencies": {
     "express": "^4.19.2"
