@@ -9,8 +9,18 @@ const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 8090;
+const BUILD_SHA = process.env.GSYS_BUILD_SHA || 'unset';
 const app = express();
 app.disable('x-powered-by');
+/* 自测修复草案：基础安全响应头（防御纵深；部署侧 nginx 亦应配置） */
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.json({ limit: '256kb' }));
 
 const DB_PATH = process.env.GSYS_DB || path.join(__dirname, 'gsys.db');
@@ -347,8 +357,9 @@ const MAX_LOGIN_FAILS = 5;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
 app.post('/api/login', (req, res) => {
   const { username, password } = req.body || {};
-  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
-    return res.status(400).json({ error: '账号与密码必填' });
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password ||
+      username.length > 64 || password.length > 128) {
+    return res.status(400).json({ error: '账号与密码必填，且用户名不超过64位、密码不超过128位' });
   }
   const rec = loginFails.get(username);
   const now = Date.now();
@@ -653,7 +664,7 @@ app.get('/api/audit', requireAuth, requireRole('chairman', 'admin'), (req, res) 
   res.json(db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200').all());
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'GSYS', version: '0.2.1' }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'GSYS', version: '0.2.1', build: BUILD_SHA }));
 
 /* ---------- FR-39 下行触达闭环：自动重推/升级/梯度催办，免人工逐条催 ----------
  * 参数按师傅 12-18 拍板定死：
@@ -845,6 +856,20 @@ app.get('/api/search', requireAuth, (req, res) => {
   const posts = db.prepare('SELECT * FROM posts WHERE body LIKE ?').all(like);
   const minutes = db.prepare('SELECT * FROM minutes WHERE title LIKE ? OR content LIKE ?').all(like, like);
   res.json({ q, tasks, crs, posts, minutes });
+});
+
+/* 自测修复草案：统一 404/异常出口，禁止把内部错误文本回显给客户端 */
+app.use((req, res) => res.status(404).json({ error: '接口不存在' }));
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.too.large') return res.status(413).json({ error: '请求体过大' });
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) {
+    return res.status(400).json({ error: '请求体不是合法 JSON' });
+  }
+  try {
+    log(SYSTEM_SEAT, '系统异常', `${req.method} ${String(req.path || '').slice(0, 80)} ${String((err && err.message) || '')}`.slice(0, 200));
+  } catch (e) { /* 日志失败不影响响应 */ }
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: '服务内部错误' });
 });
 
 module.exports = {
