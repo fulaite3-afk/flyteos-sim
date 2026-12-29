@@ -1,0 +1,56 @@
+diff --git a/app.js b/app.js
+index 32c1cf5..c9e8b74 100644
+--- a/app.js
++++ b/app.js
+@@ -4,15 +4,20 @@ const $ = s => document.querySelector(s);
+ const main = $('#main');
+ let ME = null;
+ let TAB = 'dash';
++let CSRF = '';
+ 
+ async function api(path, opts = {}) {
++  const method = opts.method || 'GET';
++  const headers = { 'Content-Type': 'application/json' };
++  if (CSRF && method !== 'GET' && method !== 'HEAD') headers['X-CSRF-Token'] = CSRF;
+   const res = await fetch(path, {
+-    method: opts.method || 'GET',
+-    headers: { 'Content-Type': 'application/json' },
++    method,
++    headers,
+     body: opts.body ? JSON.stringify(opts.body) : undefined,
+   });
+   const data = await res.json().catch(() => ({}));
+   if (!res.ok) throw new Error(data.error || ('请求失败 ' + res.status));
++  if (data && data.csrfToken) CSRF = data.csrfToken;
+   return data;
+ }
+ function toast(msg, isErr) {
+@@ -54,7 +59,7 @@ $('#logout-btn').onclick = async () => { await api('/api/logout', { method: 'POS
+ $('#pwd-btn').onclick = () => {
+   modal('修改密码', `
+     <div class="form-row"><label>原密码</label><input id="pw-old" type="password"></div>
+-    <div class="form-row"><label>新密码（至少 8 位）</label><input id="pw-new" type="password"></div>
++    <div class="form-row"><label>新密码（至少 10 位，含大小写字母、数字与特殊字符）</label><input id="pw-new" type="password"></div>
+     <button class="primary" id="pw-save">保存</button>`);
+   $('#pw-save').onclick = async () => {
+     try { await api('/api/password', { method: 'POST', body: { old: $('#pw-old').value, new: $('#pw-new').value } }); closeModal(); toast('密码已修改'); }
+@@ -377,11 +382,17 @@ async function renderSeats() {
+   ${seats.map(s => `<tr><td><b>${esc(s.name)}</b></td><td>${esc(s.post)}</td><td>${esc(s.kind)}</td><td>${esc(s.role)}</td><td>${esc(s.channel)}</td>
+   <td><span class="tag ${HEALTH_TAG[s.status] || 'muted'}">${esc(s.status)}</span></td><td>${esc(s.mentor || '—')}</td>
+   <td>${SOP.map((x, i) => `<span class="tag ${i < s.onboard_step ? 'ok' : 'muted'}" title="${x}">${i + 1}</span>`).join(' ')}</td>
+-  ${ME.level >= 3 ? `<td><button onclick="seatKey(${s.id})">密钥</button><button onclick="seatEdit(${s.id},'${esc(s.name)}',${s.onboard_step})">编辑</button></td>` : ''}</tr>`).join('')}</table>
++  ${ME.level >= 3 ? `<td><button onclick="seatKey(${s.id})">密钥</button><button data-edit-seat="${s.id}" data-seat-name="${esc(s.name)}" data-onboard-step="${Number(s.onboard_step) || 0}">编辑</button></td>` : ''}</tr>`).join('')}</table>
+   <p class="hint section-gap">SOP：①建档 ②发席位密钥 ③投上岗包 ④首条自主报到 ⑤回帖纳管（发帖自动推进到④）</p></div>`;
++  main.querySelectorAll('button[data-edit-seat]').forEach(b => {
++    b.onclick = () => seatEdit(Number(b.dataset.editSeat), b.dataset.seatName, Number(b.dataset.onboardStep));
++  });
+ }
+ window.seatKey = async id => {
+-  try { const r = await api(`/api/seats/${id}/key`); modal('席位密钥：' + r.name, `<p class="hint">免账号接入凭据，仅管理席可见。请经私密通道（L3）交付，勿入公开区。</p><div class="form-row"><input value="${esc(r.seat_key)}" readonly onclick="this.select()"></div><p class="hint">用法：请求头 X-Seat-Key: &lt;密钥&gt;</p>`); }
++  try {
++    if (!confirm('将轮换该席位密钥（旧密钥立即失效），是否继续？')) return;
++    const r = await api(`/api/seats/${id}/key/rotate`, { method: 'POST' });
++    modal('席位密钥：' + r.name, `<p class="hint">一次性显示，仅管理席可见。请经私密通道（L3）交付，勿入公开区。</p><div class="form-row"><input value="${esc(r.seat_key)}" readonly onclick="this.select()"></div><p class="hint">用法：请求头 X-Seat-Key: &lt;密钥&gt;</p>`); }
+   catch (e) { toast(e.message, true); }
+ };
+ window.seatEdit = (id, name, step) => {
