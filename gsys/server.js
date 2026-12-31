@@ -107,7 +107,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   deliver_hours REAL DEFAULT 72,
   ack_retries INTEGER DEFAULT 0,
   deliver_retries INTEGER DEFAULT 0,
-  escalate_level INTEGER DEFAULT 0
+  escalate_level INTEGER DEFAULT 0,
+  ack_hours REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS crs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +165,56 @@ CREATE TABLE IF NOT EXISTS fr39_events (
   created_at TEXT DEFAULT (datetime('now','localtime')),
   UNIQUE(task_id, kind, tier)
 );
+CREATE TABLE IF NOT EXISTS board_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT UNIQUE NOT NULL,
+  status TEXT DEFAULT 'ACTIVE',
+  valid_from TEXT DEFAULT '',
+  valid_until TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  created_by TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS duties (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  duty_type TEXT NOT NULL,
+  source_ref TEXT DEFAULT '',
+  title TEXT NOT NULL,
+  detail TEXT DEFAULT '',
+  assignee_role TEXT DEFAULT '',
+  assignee_seat TEXT DEFAULT '',
+  deadline_at TEXT DEFAULT '',
+  ack_deadline TEXT NOT NULL,
+  next_repush_at TEXT DEFAULT '',
+  ack_hours REAL DEFAULT 0,
+  ack_retries INTEGER DEFAULT 0,
+  escalate_level INTEGER DEFAULT 0,
+  priority TEXT DEFAULT 'normal',
+  status TEXT DEFAULT 'PENDING',
+  created_by TEXT DEFAULT '',
+  closed_at TEXT DEFAULT '',
+  close_note TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS duty_acknowledgements (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  duty_id INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  ack_type TEXT NOT NULL,
+  reason_category TEXT DEFAULT '',
+  evidence_ref TEXT DEFAULT '',
+  content TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS duty_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  duty_id INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  actor TEXT DEFAULT '',
+  at TEXT DEFAULT (datetime('now','localtime')),
+  detail_category TEXT DEFAULT ''
+);
 `);
 /* 老库迁移：补齐 FR-39 / 安全整改字段（幂等） */
 for (const col of [
@@ -175,6 +226,7 @@ for (const col of [
   "ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'normal'",
   "ALTER TABLE tasks ADD COLUMN next_repush_at TEXT DEFAULT ''",
   "ALTER TABLE tasks ADD COLUMN deliver_hours REAL DEFAULT 72",
+  "ALTER TABLE tasks ADD COLUMN ack_hours REAL DEFAULT 0",
   "ALTER TABLE crs ADD COLUMN board_ref TEXT DEFAULT ''",
   "ALTER TABLE seats ADD COLUMN seat_key_hash TEXT DEFAULT ''",
   "ALTER TABLE users ADD COLUMN must_change_pw INTEGER DEFAULT 1",
@@ -194,10 +246,14 @@ for (const s of db.prepare("SELECT id, seat_key FROM seats WHERE seat_key IS NOT
   db.prepare("UPDATE seats SET seat_key_hash = ?, seat_key = '' WHERE id = ?").run(h, s.id);
 }
 
-/* 安全复核③：审计 only-append 下沉到数据库层（禁止 UPDATE/DELETE） */
+/* 安全复核③ + R7：审计/FR-39 事件/值守事件 only-append 下沉到数据库层（禁止 UPDATE/DELETE） */
 for (const trg of [
   "CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
-  "CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END"
+  "CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+  "CREATE TRIGGER IF NOT EXISTS fr39_events_no_update BEFORE UPDATE ON fr39_events BEGIN SELECT RAISE(ABORT, 'fr39_events is append-only'); END",
+  "CREATE TRIGGER IF NOT EXISTS fr39_events_no_delete BEFORE DELETE ON fr39_events BEGIN SELECT RAISE(ABORT, 'fr39_events is append-only'); END",
+  "CREATE TRIGGER IF NOT EXISTS duty_events_no_update BEFORE UPDATE ON duty_events BEGIN SELECT RAISE(ABORT, 'duty_events is append-only'); END",
+  "CREATE TRIGGER IF NOT EXISTS duty_events_no_delete BEFORE DELETE ON duty_events BEGIN SELECT RAISE(ABORT, 'duty_events is append-only'); END"
 ]) {
   try { db.exec(trg); } catch (e) { console.warn('[GSYS] 审计触发器创建失败:', e.message); }
 }
@@ -258,29 +314,66 @@ function log(who, action, detail) {
   db.prepare('INSERT INTO audit_log (who, action, detail) VALUES (?,?,?)').run(who, action, detail || '');
 }
 
-/* ---------- 工具 ---------- */
-const IP_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/;
-const TOKEN_RE = /(?:ghp_|gho_|ghu_|github_pat_|sk-|Bearer\s+)[A-Za-z0-9_\-]{12,}/i;
+/* ---------- R1 保密扫描：统一前置规范化（NFKC + 去零宽/双向/格式控制符 + 空白折叠）+ raw/norm/compact 三路匹配 ---------- */
+const INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\u00AD\u061C\u180E]/g;
+const WS_RE = /[\s\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g;
+const IPV4_RE = /(?<![\d])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d])/;
+const IPV6_RE = /(?<![0-9a-fA-F:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:(?!:)|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4})(?![0-9a-fA-F:])/;
+const TOKEN_RE = /(?:ghp_|gho_|ghu_|github_pat_|sk-|xox[baprs]-|AKIA[0-9A-Z]{12,}|Bearer)\s*[A-Za-z0-9_\-]{12,}/i;
 const FORBIDDEN_WORDS = ['出勤率', '应到', '实到', '缺勤', '未签', '考勤'];
-function secretScan(text) {
-  if (IP_RE.test(text)) return '命中真实 IP，已按保密红线拦截';
-  if (TOKEN_RE.test(text)) return '命中疑似凭据/令牌，已阻断';
-  for (const w of GEO_BLACKLIST) if (text.includes(w)) return '命中地名/敏感黑名单，已按保密红线拦截';
+function normalizeScanText(raw) {
+  const str = String(raw == null ? '' : raw);
+  let norm = str.normalize('NFKC');
+  norm = norm.replace(INVISIBLE_RE, '').replace(/\p{Cf}/gu, '');
+  norm = norm.replace(WS_RE, ' ').trim();
+  const compact = norm.replace(/\s+/g, '');
+  const tight = compact.replace(/-/g, '');
+  return { raw: str, norm, compact, tight };
+}
+function secretScanDetail(text) {
+  const v = normalizeScanText(text);
+  for (const f of [v.norm, v.compact, v.tight]) {
+    if (IPV4_RE.test(f) || IPV6_RE.test(f)) return { category: 'SECRET_IP', message: '命中真实 IP，已按保密红线拦截' };
+    if (TOKEN_RE.test(f)) return { category: 'SECRET_TOKEN', message: '命中疑似凭据/令牌，已阻断' };
+  }
+  if (GEO_BLACKLIST.length > 0) {
+    const formsLow = [v.norm.toLowerCase(), v.compact.toLowerCase(), v.tight.toLowerCase()];
+    for (const w of GEO_BLACKLIST) {
+      const e = normalizeScanText(w);
+      const keys = [e.norm.toLowerCase(), e.compact.toLowerCase(), e.tight.toLowerCase()].filter(Boolean);
+      if (keys.some((k) => formsLow.some((f) => f.includes(k)))) {
+        return { category: 'GEO_BLACKLIST', message: '命中地名/敏感黑名单，已按保密红线拦截' };
+      }
+    }
+  }
   return null;
 }
+function secretScan(text) { const d = secretScanDetail(text); return d ? d.message : null; }
 function warmScan(text) {
-  for (const w of FORBIDDEN_WORDS) if (text.includes(w)) return `含考核化词「${w}」，违反温情口径`;
+  const v = normalizeScanText(text);
+  for (const w of FORBIDDEN_WORDS) {
+    if (v.norm.includes(w) || v.compact.includes(w.replace(/\s+/g, ''))) return `含考核化词「${w}」，违反温情口径`;
+  }
   return null;
 }
-/* M2 全通道内容扫描：保密红线（IP/凭据/黑名单）+ 温情口径，命中返回原因并留审计（不落原文） */
-function scanContent(text, who, channel) {
+/* R1：统一保密守卫。8 个写入通道（发帖/签到/纪要/派单/CR报备/CR审批说明/CR批复凭据/任务动作）+ 值守通道全部经此入口；审计只记 channel + reason_category，不记原文 */
+function assertNoSecrets(channel, text, who) {
   const raw = String(text == null ? '' : text);
-  const sec = secretScan(raw);
-  if (sec) { log(who || SYSTEM_SEAT, '保密拦截', `${channel} ${sec}`); return sec; }
+  const sec = secretScanDetail(raw);
+  if (sec) {
+    log(who || SYSTEM_SEAT, '保密拦截', `${channel} ${sec.category}`);
+    return sec.message;
+  }
   const warm = warmScan(raw);
-  if (warm) { log(who || SYSTEM_SEAT, '温情口径拦截', `${channel} ${warm}`); return warm; }
+  if (warm) {
+    const word = (warm.match(/「([^」]+)」/) || [])[1] || '';
+    log(who || SYSTEM_SEAT, '温情口径拦截', `${channel} WARM_WORD${word ? ':' + word : ''}`);
+    return warm;
+  }
   return null;
 }
+/* 兼容旧调用名 */
+function scanContent(text, who, channel) { return assertNoSecrets(channel, text, who); }
 function rand4() { return crypto.randomBytes(2).toString('hex'); }
 function seq() {
   const d = new Date();
@@ -289,12 +382,29 @@ function seq() {
 }
 
 /* ---------- 认证中间件 ---------- */
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const KNOWN_ROLES = new Set(['chairman', 'admin', 'manager', 'member', 'cloud', 'business', 'system']);
 const MUST_CHANGE_ALLOW = new Set(['/api/me', '/api/change-password', '/api/logout']);
+function getSessionCookies(req) {
+  const h = String(req.headers.cookie || '');
+  const out = [];
+  for (const part of h.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === 'gsys_session') {
+      const v = part.slice(i + 1).trim();
+      if (v) out.push(v);
+    }
+  }
+  return out;
+}
+/* R4：会话解析同时校验席位状态（offline 席位会话失效）；多/同名 Cookie 解析歧义按无效会话处理 */
 function getSession(req) {
-  const h = req.headers.cookie || '';
-  const m = h.match(/gsys_session=([^;]+)/);
-  if (!m) return null;
-  return db.prepare('SELECT s.*, u.seat, u.role, u.must_change_pw FROM sessions s JOIN users u ON u.id = s.seat_id WHERE s.token = ?').get(m[1]) || null;
+  const toks = getSessionCookies(req);
+  if (toks.length !== 1) return null;
+  const row = db.prepare('SELECT s.*, u.seat, u.role, u.must_change_pw, st.status AS seat_status FROM sessions s JOIN users u ON u.id = s.seat_id LEFT JOIN seats st ON st.name = u.seat WHERE s.token = ?').get(toks[0]);
+  if (!row || row.seat_status === 'offline') return null;
+  return row;
 }
 function requireAuth(req, res, next) {
   const s = getSession(req);
@@ -307,13 +417,22 @@ function requireAuth(req, res, next) {
 }
 function requireRole(...roles) {
   return (req, res, next) => {
-    if (!req.session) return res.status(401).json({ error: '未登录' });
-    if (!roles.includes(req.session.role)) return res.status(403).json({ error: '权限不足' });
+    const role = currentRole(req);
+    if (!role) return res.status(401).json({ error: '未登录' });
+    if (!roles.includes(role)) return res.status(403).json({ error: '权限不足' });
     next();
   };
 }
-/* 会话或席位密钥二选一：智能体凭 X-Seat-Key 免账号接入，权限收敛到本席位 */
+function currentRole(req) { return (req.session && req.session.role) || (req.auth && req.auth.role) || ''; }
+function currentSeat(req) { return (req.session && req.session.seat) || (req.auth && req.auth.seat) || ''; }
+/* R3：读接口角色白名单默认拒绝（role=none / 未知角色一律 403），6 个 GET 逐接口挂接，/api/me 除外 */
+function requireKnownRole(req, res, next) {
+  if (!KNOWN_ROLES.has(currentRole(req))) return res.status(403).json({ error: '权限不足' });
+  next();
+}
+/* 会话或席位密钥二选一：智能体凭 X-Seat-Key 免账号接入，权限收敛到本席位；Cookie 会话优先且不再回落密钥通道 */
 function requireAuthOrSeatKey(req, res, next) {
+  const toks = getSessionCookies(req);
   const s = getSession(req);
   if (s) {
     if (s.must_change_pw) return res.status(403).json({ error: '首次登录须先修改初始密码', code: 'MUST_CHANGE_PASSWORD' });
@@ -321,7 +440,9 @@ function requireAuthOrSeatKey(req, res, next) {
     req.auth = { seat: s.seat, role: s.role, via: 'session' };
     return next();
   }
-  const key = req.headers['x-seat-key'];
+  if (toks.length > 0) return res.status(401).json({ error: '会话无效或已过期，请重新登录' });
+  const rawKey = req.headers['x-seat-key'];
+  const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim() : '';
   if (key) {
     const seat = verifySeatKey(key);
     if (!seat) return res.status(403).json({ error: '席位密钥无效或已吊销' });
@@ -330,22 +451,46 @@ function requireAuthOrSeatKey(req, res, next) {
   }
   return res.status(401).json({ error: '未登录或未提供有效席位密钥' });
 }
-/* L2 CSRF 防护：Cookie 会话的写请求必须携带与会话绑定的 X-CSRF-Token；席位密钥请求不受 Cookie 约束 */
-function csrfGuard(req, res, next) {
-  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-  if (!mutating || req.path === '/api/login') return next();
-  if (req.headers['x-seat-key']) return next();
-  const s = getSession(req);
-  if (!s) return next();
-  const tok = req.headers['x-csrf-token'];
-  const expected = s.csrf_token || '';
-  if (!tok || !expected || tok.length !== expected.length ||
-      !crypto.timingSafeEqual(Buffer.from(tok), Buffer.from(expected))) {
-    return res.status(403).json({ error: 'CSRF 校验失败：写请求须携带有效 X-CSRF-Token', code: 'CSRF_FAILED' });
-  }
-  next();
+/* R2 写请求守卫（合并双守卫）：
+ * - 有有效 Cookie 会话 → 必须校验会话绑定 X-CSRF-Token（恒定时间比较）；同时带非空 x-seat-key 一律 403 AMBIGUOUS_AUTH；
+ * - 仅无 Cookie 且 verifySeatKey 验真通过 → 才允许免 Token；
+ * - 携带无效/过期 Cookie 不回落到密钥通道（401 要求重新登录）。 */
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
-app.use(csrfGuard);
+function authorizeWrite(req, res, next) {
+  if (!MUTATING_METHODS.has(req.method)) return next();
+  if (req.path === '/api/login') return next();
+  const toks = getSessionCookies(req);
+  const s = getSession(req);
+  const rawKey = req.headers['x-seat-key'];
+  const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim() : '';
+  if (s) {
+    if (key) {
+      log(s.seat, '写请求拦截', `${req.method} ${String(req.path).slice(0, 60)} AMBIGUOUS_AUTH`);
+      return res.status(403).json({ error: '会话与席位密钥不得混用，请仅使用会话 + X-CSRF-Token', code: 'AMBIGUOUS_AUTH' });
+    }
+    const tok = req.headers['x-csrf-token'];
+    if (!safeEqual(typeof tok === 'string' ? tok : '', s.csrf_token || '')) {
+      return res.status(403).json({ error: 'CSRF 校验失败：写请求须携带有效 X-CSRF-Token', code: 'CSRF_FAILED' });
+    }
+    req.principal = { type: 'session', seat: s.seat, role: s.role };
+    return next();
+  }
+  if (toks.length > 0) return res.status(401).json({ error: '会话无效或已过期，请重新登录' });
+  if (key) {
+    const seat = verifySeatKey(key);
+    if (!seat) return res.status(403).json({ error: '席位密钥无效或已吊销' });
+    req.principal = { type: 'seat_key', seat: seat.name, role: seat.role };
+    return next();
+  }
+  if (req.path === '/api/logout') return next();
+  return res.status(401).json({ error: '未登录或未提供有效席位密钥' });
+}
+app.use(authorizeWrite);
 function setSessionCookie(req, res, token) {
   const secure = process.env.GSYS_COOKIE_SECURE === '1' || req.secure || req.headers['x-forwarded-proto'] === 'https';
   res.setHeader('Set-Cookie', `gsys_session=${token}; Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`);
@@ -373,6 +518,12 @@ app.post('/api/login', (req, res) => {
     return res.status(401).json({ error: '账号或密码错误' });
   }
   loginFails.delete(username);
+  /* R4：登录校验席位状态，offline 席位不得签发会话 */
+  const seatRow = db.prepare('SELECT name, status FROM seats WHERE name = ?').get(u.seat);
+  if (seatRow && seatRow.status === 'offline') {
+    log(u.seat, '登录失败', '席位已停用(offline)');
+    return res.status(403).json({ error: '席位已停用，无法登录' });
+  }
   const token = crypto.randomBytes(24).toString('hex');
   const csrfToken = crypto.randomBytes(24).toString('hex');
   db.prepare('INSERT INTO sessions (token, seat_id, csrf_token) VALUES (?,?,?)').run(token, u.id, csrfToken);
@@ -413,7 +564,7 @@ app.post('/api/change-password', requireAuth, (req, res) => {
 });
 
 /* ---------- 席位（FR-01/FR-03） ---------- */
-app.get('/api/seats', requireAuthOrSeatKey, (req, res) => {
+app.get('/api/seats', requireAuthOrSeatKey, requireKnownRole, (req, res) => {
   const rows = db.prepare('SELECT id, name, role, status FROM seats ORDER BY id').all();
   res.json(rows);
 });
@@ -467,7 +618,7 @@ function resolveHours(v, def) {
 app.post('/api/tasks', requireAuth, requireRole('chairman', 'admin', 'manager'), (req, res) => {
   const { title, detail, assignee, cr_code, ack_hours, deliver_hours, priority } = req.body || {};
   if (!title || typeof title !== 'string' || !title.trim()) return res.status(400).json({ error: '任务标题必填' });
-  const hit = scanContent([title, detail, assignee].filter(Boolean).join('\n'), req.session.seat, '派单');
+  const hit = assertNoSecrets('派单', [title, detail, assignee].filter(Boolean).join('\n'), req.session.seat);
   if (hit) return res.status(422).json({ error: hit });
   const code = 'T-' + seq() + '-' + rand4();
   const prio = priority === 'urgent' ? 'urgent' : 'normal';
@@ -478,13 +629,13 @@ app.post('/api/tasks', requireAuth, requireRole('chairman', 'admin', 'manager'),
   const addHours = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();
   const ackD = addHours(ackH);
   const delD = addHours(delH);
-  db.prepare('INSERT INTO tasks (code, title, detail, assignee, cr_code, status, priority, ack_deadline, deliver_deadline, deliver_hours) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(code, title.trim(), detail || '', assignee || '', cr_code || '', '待领', prio, ackD, delD, delH);
+  db.prepare('INSERT INTO tasks (code, title, detail, assignee, cr_code, status, priority, ack_deadline, deliver_deadline, deliver_hours, ack_hours) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(code, title.trim(), detail || '', assignee || '', cr_code || '', '待领', prio, ackD, delD, delH, ackH);
   log(req.session.seat, '派单', `${code} ${title.trim()} 优先级${prio} 回执截止${ackD} 交付截止${delD}`);
   res.json({ code, status: '待领', priority: prio, ack_hours: ackH, deliver_hours: delH, ack_deadline: ackD, deliver_deadline: delD });
 });
 
-app.get('/api/tasks', requireAuth, (req, res) => {
+app.get('/api/tasks', requireAuth, requireKnownRole, (req, res) => {
   res.json(db.prepare('SELECT * FROM tasks ORDER BY id DESC').all());
 });
 
@@ -500,7 +651,7 @@ app.post('/api/tasks/:id/action', requireAuth, (req, res) => {
     return res.status(403).json({ error: '无权操作他人任务' });
   }
   if (['ack', 'start', 'deliver', 'accept'].includes(action)) {
-    const hit = scanContent(note || '', req.session.seat, '任务动作');
+    const hit = assertNoSecrets('任务动作', note || '', req.session.seat);
     if (hit) return res.status(422).json({ error: hit });
   }
 
@@ -553,7 +704,7 @@ app.post('/api/tasks/:id/action', requireAuth, (req, res) => {
 app.post('/api/crs', requireAuth, requireRole('chairman', 'admin', 'manager'), (req, res) => {
   const { title, level, source, impact, discussion, rollback } = req.body || {};
   if (!title || typeof title !== 'string' || !title.trim()) return res.status(400).json({ error: '标题必填' });
-  const hit = scanContent([title, source, impact, discussion, rollback].filter(Boolean).join('\n'), req.session.seat, 'CR报备');
+  const hit = assertNoSecrets('CR报备', [title, source, impact, discussion, rollback].filter(Boolean).join('\n'), req.session.seat);
   if (hit) return res.status(422).json({ error: hit });
   const lv = level === 'major' ? 'major' : 'minor';
   const code = 'CR-' + seq() + '-' + rand4();
@@ -564,7 +715,7 @@ app.post('/api/crs', requireAuth, requireRole('chairman', 'admin', 'manager'), (
   res.json({ code, status });
 });
 
-app.get('/api/crs', requireAuth, (req, res) => {
+app.get('/api/crs', requireAuth, requireKnownRole, (req, res) => {
   res.json(db.prepare('SELECT * FROM crs ORDER BY id DESC').all());
 });
 
@@ -584,7 +735,7 @@ app.post('/api/crs/:id/approve', requireAuth, requireRole('chairman', 'admin', '
     log(req.session.seat, 'CR 审批越权拦截', `${cr.code} ${stage} role=${req.session.role}`);
     return res.status(403).json({ error: '当前角色无权执行该审批阶段' });
   }
-  const hit = scanContent(note || '', req.session.seat, 'CR审批说明');
+  const hit = assertNoSecrets('CR审批说明', note || '', req.session.seat);
   if (hit) return res.status(422).json({ error: hit });
   if (stage === 'internal') {
     if (cr.internal) return res.status(409).json({ error: '内部讨论已通过' });
@@ -600,13 +751,59 @@ app.post('/api/crs/:id/approve', requireAuth, requireRole('chairman', 'admin', '
       log(req.session.seat, 'CR 审批拦截', `${cr.code} board 缺 board_ref（空凭据禁止批准）`);
       return res.status(422).json({ error: '董事会批准必须提供非空 board_ref（批复文号/批复文件哈希），空凭据禁止批准' });
     }
-    const hitRef = scanContent(ref, req.session.seat, 'CR批复凭据');
+    const hitRef = assertNoSecrets('CR批复凭据', ref, req.session.seat);
     if (hitRef) return res.status(422).json({ error: hitRef });
+    /* R5：board_ref 接入董事会台账校验真伪与时效；过渡期（台账未收录）人工核验留痕并标注 */
+    const dupRef = db.prepare('SELECT id, code FROM crs WHERE board_ref = ? AND id != ?').get(ref, cr.id);
+    if (dupRef) {
+      log(req.session.seat, 'CR 审批拦截', `${cr.code} board_ref 重复（已被 ${dupRef.code} 使用）`);
+      return res.status(422).json({ error: '该 board_ref 已被其他 CR 使用，禁止复用' });
+    }
+    const ledger = db.prepare('SELECT * FROM board_ledger WHERE ref = ?').get(ref);
+    if (ledger) {
+      const nowMs = Date.now();
+      const fromMs = ledger.valid_from ? new Date(ledger.valid_from).getTime() : 0;
+      const untilMs = ledger.valid_until ? new Date(ledger.valid_until).getTime() : 0;
+      const bad = ledger.status !== 'ACTIVE' || (fromMs && nowMs < fromMs) || (untilMs && nowMs > untilMs);
+      if (bad) {
+        log(req.session.seat, 'CR 审批拦截', `${cr.code} board_ref 台账校验未通过(状态或时效)`);
+        return res.status(422).json({ error: 'board_ref 台账校验未通过：凭据非有效状态或已超有效期' });
+      }
+      log(req.session.seat, 'CR 凭据台账核验', `${cr.code} 凭据:${ref} 台账一致`);
+      req.boardLedgerVerified = true;
+    } else {
+      log(req.session.seat, 'CR 凭据人工核验留痕', `${cr.code} 凭据:${ref} 台账未收录，过渡期人工核验留痕`);
+      req.boardLedgerVerified = false;
+    }
     db.prepare("UPDATE crs SET board=1, status='已批准', board_ref=? WHERE id=?").run(ref, cr.id);
   }
   const updated = db.prepare('SELECT * FROM crs WHERE id=?').get(cr.id);
   log(req.session.seat, 'CR 审批', `${cr.code} ${stage}${stage === 'board' ? ' 凭据:' + updated.board_ref : ''}`);
-  res.json({ status: updated.status, board_ref: updated.board_ref || '' });
+  res.json({ status: updated.status, board_ref: updated.board_ref || '', ...(stage === 'board' ? { board_ref_verified: !!req.boardLedgerVerified } : {}) });
+});
+
+/* ---------- R5 董事会批复台账（过渡期人工核验留痕，逐步以台账为准） ---------- */
+app.get('/api/board-ledger', requireAuth, requireRole('chairman', 'admin'), (req, res) => {
+  res.json(db.prepare('SELECT * FROM board_ledger ORDER BY id DESC').all());
+});
+app.post('/api/board-ledger', requireAuth, requireRole('chairman'), (req, res) => {
+  const { ref, status, valid_from, valid_until, note } = req.body || {};
+  const r0 = typeof ref === 'string' ? ref.trim() : '';
+  if (!r0 || r0.length > 200) return res.status(422).json({ error: '台账凭据文号必填且不超过200字符' });
+  const hit = assertNoSecrets('董事会台账', [r0, note].filter(Boolean).join('\n'), req.session.seat);
+  if (hit) return res.status(422).json({ error: hit });
+  const st = status === 'REVOKED' ? 'REVOKED' : 'ACTIVE';
+  const existing = db.prepare('SELECT id FROM board_ledger WHERE ref = ?').get(r0);
+  if (existing) {
+    db.prepare('UPDATE board_ledger SET status = ?, valid_from = ?, valid_until = ?, note = ? WHERE id = ?')
+      .run(st, valid_from || '', valid_until || '', note || '', existing.id);
+    log(req.session.seat, '董事会台账更新', `凭据:${r0} 状态:${st}`);
+    return res.json({ ok: true, ref: r0, status: st, updated: true });
+  }
+  db.prepare('INSERT INTO board_ledger (ref, status, valid_from, valid_until, note, created_by) VALUES (?,?,?,?,?,?)')
+    .run(r0, st, valid_from || '', valid_until || '', note || '', req.session.seat);
+  log(req.session.seat, '董事会台账登记', `凭据:${r0} 状态:${st}`);
+  res.json({ ok: true, ref: r0, status: st, updated: false });
 });
 /* ---------- 发帖 / 保密扫描（FR-05/09/23/24/26） ---------- */
 app.post('/api/posts', requireAuthOrSeatKey, (req, res) => {
@@ -614,7 +811,7 @@ app.post('/api/posts', requireAuthOrSeatKey, (req, res) => {
   if (!body || typeof body !== 'string') return res.status(400).json({ error: '内容必填' });
   const who = req.auth.seat;
   if (seat && seat !== who) return res.status(403).json({ error: '不能冒充他人发帖' });
-  const hit = scanContent(body, who, '发帖');
+  const hit = assertNoSecrets('发帖', body, who);
   if (hit) return res.status(422).json({ error: hit });
   const ln = typeof lane === 'string' && lane.trim() ? lane.trim() : '任务决策报备';
   db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run(ln, who, body);
@@ -630,7 +827,7 @@ app.post('/api/checkins', requireAuthOrSeatKey, (req, res) => {
   if (!slot || !state) return res.status(400).json({ error: '参数不完整' });
   const st = Number(state);
   if (![1, 2, 3].includes(st)) return res.status(400).json({ error: '三态：1领任务 2递话 3纯报到' });
-  const hit = scanContent(note || '', who, '签到');
+  const hit = assertNoSecrets('签到', note || '', who);
   if (hit) return res.status(422).json({ error: hit });
 
   if (st === 3) {
@@ -652,12 +849,201 @@ app.post('/api/minutes', requireAuth, requireRole('chairman', 'admin'), (req, re
   const today = new Date().toISOString().slice(0, 10);
   if (meeting_date > today) return res.status(422).json({ error: '禁止预填未来会议/虚构决议' });
   if (!source_ref || typeof source_ref !== 'string' || !source_ref.trim()) return res.status(400).json({ error: '纪要必须有原始发言/记录依据' });
-  const hit = scanContent([title, source_ref, content].join('\n'), req.session.seat, '会议纪要');
+  const hit = assertNoSecrets('会议纪要', [title, source_ref, content].join('\n'), req.session.seat);
   if (hit) return res.status(422).json({ error: hit });
   db.prepare('INSERT INTO minutes (title, meeting_date, source_ref, content) VALUES (?,?,?,?)').run(title, meeting_date, source_ref, content);
   log(req.session.seat, '纪要入库', title);
   res.json({ ok: true });
 });
+
+/* ---------- 条件 A 值守闭环（FR-40）：指派→限时回执→超时重推→分级升级→裁定闭环→全程审计 ----------
+ * 通道降级为通知出口：仅下行通知（消息带 duty_id），不接受通道消息作为回执来源；回执只认系统内 duty 状态。 */
+const DUTY_ACK_TYPES = new Set(['FACTUAL', 'BLOCKED']);
+const DUTY_VAGUE_RE = /^(收到|已收到|好的|ok|明白|知道|已阅|一切正常|正常|没问题)[，,。.\s]*(明天交|今天交|稍后回|马上|待会|回头|晚点|晚点回|明天回|稍后处理|在忙)?[。.!！]*$/i;
+const DUTY_MIN_CONTENT = 6;
+function parseTimeMs(v) { if (!v) return 0; const t = new Date(v).getTime(); return Number.isFinite(t) ? t : 0; }
+function addDutyEvent(dutyId, eventType, actor, detailCategory) {
+  db.prepare('INSERT INTO duty_events (duty_id, event_type, actor, detail_category) VALUES (?,?,?,?)').run(dutyId, eventType, actor || SYSTEM_SEAT, detailCategory || '');
+}
+/* 内部通知适配器：只发通知到内部通道（#2），体带 duty_id 供对账，不接受通道消息作为回执来源 */
+function notifyDuty(d, kind, text) {
+  db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)').run('#2', SYSTEM_SEAT, `【值守通知·${kind}】duty_id=${d.id} ${text}`);
+  log(SYSTEM_SEAT, '值守通知', `duty_id=${d.id} ${kind}`);
+}
+
+app.post('/api/duties', requireAuth, requireRole('chairman', 'admin', 'manager'), (req, res) => {
+  const { duty_type, source_ref, title, detail, assignee_seat, assignee_role, deadline_at, ack_deadline, ack_hours, priority } = req.body || {};
+  const dtype = typeof duty_type === 'string' ? duty_type.trim() : '';
+  const sref = typeof source_ref === 'string' ? source_ref.trim() : '';
+  const ttl = typeof title === 'string' ? title.trim() : '';
+  const seat = typeof assignee_seat === 'string' ? assignee_seat.trim() : '';
+  const role = typeof assignee_role === 'string' ? assignee_role.trim() : '';
+  const missing = [];
+  if (!dtype) missing.push('duty_type');
+  if (!sref) missing.push('source_ref');
+  if (!ttl) missing.push('title');
+  if (!seat && !role) missing.push('assignee(责任人)');
+  let ackD = parseTimeMs(ack_deadline);
+  let ackH = Number(ack_hours);
+  if (!ackD && !(Number.isFinite(ackH) && ackH > 0)) missing.push('ack_deadline/ack_hours(回执时限)');
+  if (missing.length > 0) return res.status(422).json({ error: `值守指派缺必填字段：${missing.join('、')}`, code: 'DUTY_FIELDS_MISSING' });
+  if (seat && !db.prepare('SELECT id FROM seats WHERE name = ?').get(seat)) return res.status(422).json({ error: '责任人席位不存在' });
+  if (role && !KNOWN_ROLES.has(role)) return res.status(422).json({ error: '责任人角色不合法' });
+  const prio = priority === 'urgent' ? 'urgent' : 'normal';
+  const fallbackH = prio === 'urgent' ? FR39.ack_hours_urgent : FR39.ack_hours_normal;
+  if (!ackD) { ackH = Math.min(ackH, 24 * 30); ackD = Date.now() + ackH * 3600 * 1000; }
+  else if (!(Number.isFinite(ackH) && ackH > 0)) { ackH = Math.max((ackD - Date.now()) / 3600000, 0.01); }
+  else { ackH = Math.min(ackH, 24 * 30); }
+  if (!Number.isFinite(ackH) || ackH <= 0) ackH = fallbackH;
+  const hit = assertNoSecrets('值守指派', [dtype, sref, ttl, detail].filter(Boolean).join('\n'), currentSeat(req));
+  if (hit) return res.status(422).json({ error: hit });
+  const ackIso = new Date(ackD).toISOString();
+  const info = db.prepare("INSERT INTO duties (duty_type, source_ref, title, detail, assignee_role, assignee_seat, deadline_at, ack_deadline, next_repush_at, ack_hours, priority, status, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(dtype, sref, ttl, detail || '', role, seat, deadline_at || '', ackIso, ackIso, ackH, prio, 'PENDING', currentSeat(req));
+  const id = Number(info.lastInsertRowid);
+  addDutyEvent(id, 'ASSIGNED', currentSeat(req), dtype);
+  log(currentSeat(req), '值守指派', `duty_id=${id} 类型:${dtype} 责任人:${seat || role} 回执截止:${ackIso}`);
+  res.json({ ok: true, id, duty_id: id, status: 'PENDING', ack_deadline: ackIso, ack_hours: ackH, duty_type: dtype, assignee_seat: seat, assignee_role: role });
+});
+
+app.post('/api/duties/:id/ack', requireAuthOrSeatKey, (req, res) => {
+  const d = db.prepare('SELECT * FROM duties WHERE id = ?').get(Number(req.params.id));
+  if (!d) return res.status(404).json({ error: '值守任务不存在' });
+  const actor = currentSeat(req);
+  const actorRole = currentRole(req);
+  const isAssignee = (d.assignee_seat && d.assignee_seat === actor) || (d.assignee_role && d.assignee_role === actorRole);
+  if (!isAssignee && !['chairman', 'admin'].includes(actorRole)) {
+    log(actor, '值守回执拦截', `duty_id=${d.id} 非责任人越权提交`);
+    return res.status(403).json({ error: '仅责任人（或董事长/管理席）可提交值守回执' });
+  }
+  if (d.status === 'CLOSED') return res.status(409).json({ error: '值守任务已销项' });
+  if (d.status === 'ACKED' || d.status === 'OVERDUE_ACKED') return res.status(409).json({ error: '值守任务已提交有效回执' });
+  const body = req.body || {};
+  const rawContent = body.content != null ? body.content : body.note;
+  const content = typeof rawContent === 'string' ? rawContent.trim() : '';
+  const reasonRaw = body.reason_category != null ? String(body.reason_category).trim() : '';
+  const evidenceRef = body.evidence_ref != null ? String(body.evidence_ref).trim() : '';
+  const ackType = body.ack_type != null ? String(body.ack_type).trim().toUpperCase() : (reasonRaw ? 'BLOCKED' : 'FACTUAL');
+  if (!DUTY_ACK_TYPES.has(ackType)) return res.status(422).json({ error: 'ack_type 仅支持 FACTUAL 或 BLOCKED' });
+  const hit = assertNoSecrets('值守回执', [content, reasonRaw, evidenceRef].filter(Boolean).join('\n'), actor);
+  if (hit) return res.status(422).json({ error: hit });
+  /* A-3：6-02 空报平安拦截扩展至值守回执口（"一切正常""收到，明天交"等无信息回执 422、不落回执、不销项） */
+  const compactLen = content.replace(/[\s，,。.、；;：:！!？?\-—_]/g, '').length;
+  const tooVague = !content || EMPTY_ACK_RE.test(content) || DUTY_VAGUE_RE.test(content);
+  if (tooVague || (ackType === 'BLOCKED' ? !reasonRaw : compactLen < DUTY_MIN_CONTENT)) {
+    log(actor, '值守回执拦截', `duty_id=${d.id} 空报平安或信息不足`);
+    return res.status(422).json({ error: '值守回执须含事实字段或明确受阻原因类别，禁止空报平安（如「一切正常」「收到，明天交」）' });
+  }
+  if (reasonRaw.length > 40) return res.status(422).json({ error: 'reason_category 过长' });
+  /* A-7：逾期补回执永久留痕（OVERDUE_ACKED + 超时时长；不清除 ack_retries/escalate_level/事件线） */
+  const nowMs = Date.now();
+  const ackD = parseTimeMs(d.ack_deadline);
+  const overdue = nowMs > ackD || d.status === 'OVERDUE' || d.status === 'ESCALATED';
+  const overdueMin = overdue ? Math.max(1, Math.round((nowMs - ackD) / 60000)) : 0;
+  const storedType = overdue ? (ackType === 'BLOCKED' ? 'OVERDUE_BLOCKED' : 'OVERDUE_FACTUAL') : ackType;
+  const newStatus = overdue ? 'OVERDUE_ACKED' : 'ACKED';
+  const nowIso = new Date(nowMs).toISOString();
+  db.prepare('INSERT INTO duty_acknowledgements (duty_id, actor, ack_type, reason_category, evidence_ref, content) VALUES (?,?,?,?,?,?)')
+    .run(d.id, actor, storedType, reasonRaw, evidenceRef, content.slice(0, 1000));
+  db.prepare('UPDATE duties SET status = ?, updated_at = ? WHERE id = ?').run(newStatus, nowIso, d.id);
+  addDutyEvent(d.id, 'ACKED', actor, overdue ? `OVERDUE_ACKED;overdue_minutes=${overdueMin};type=${storedType}` : storedType);
+  if (overdue) {
+    addDutyEvent(d.id, 'OVERDUE', actor, `OVERDUE_ACKED_CONFIRMED;overdue_minutes=${overdueMin}`);
+    log(actor, '值守逾期补回', `duty_id=${d.id} 类型:${storedType} 逾期${overdueMin}分钟 类别:${reasonRaw || '-'}`);
+  }
+  log(actor, '值守回执', `duty_id=${d.id} 类型:${storedType} 状态:${newStatus} 类别:${reasonRaw || '-'}`);
+  res.json({ ok: true, id: d.id, duty_id: d.id, status: newStatus, ack_type: storedType, overdue, overdue_minutes: overdueMin });
+});
+
+app.get('/api/duties', requireAuthOrSeatKey, requireKnownRole, (req, res) => {
+  res.json(db.prepare('SELECT * FROM duties ORDER BY id DESC').all());
+});
+app.get('/api/duties/:id', requireAuthOrSeatKey, requireKnownRole, (req, res) => {
+  const d = db.prepare('SELECT * FROM duties WHERE id = ?').get(Number(req.params.id));
+  if (!d) return res.status(404).json({ error: '值守任务不存在' });
+  const acknowledgements = db.prepare('SELECT * FROM duty_acknowledgements WHERE duty_id = ? ORDER BY id').all(d.id);
+  const events = db.prepare('SELECT * FROM duty_events WHERE duty_id = ? ORDER BY id').all(d.id);
+  res.json({ duty: d, acknowledgements, events });
+});
+app.post('/api/duties/:id/close', requireAuth, requireRole('chairman', 'admin'), (req, res) => {
+  const d = db.prepare('SELECT * FROM duties WHERE id = ?').get(Number(req.params.id));
+  if (!d) return res.status(404).json({ error: '值守任务不存在' });
+  if (d.status === 'CLOSED') return res.status(409).json({ error: '值守任务已销项' });
+  if (d.status !== 'ACKED' && d.status !== 'OVERDUE_ACKED') {
+    return res.status(409).json({ error: '值守任务须先有有效回执方可销项（硬闸门）' });
+  }
+  const note = (req.body && typeof req.body.note === 'string') ? req.body.note.trim() : '';
+  const hit = assertNoSecrets('值守销项', note, currentSeat(req));
+  if (hit) return res.status(422).json({ error: hit });
+  const prev = d.status;
+  const nowIso = new Date().toISOString();
+  db.prepare("UPDATE duties SET status = 'CLOSED', closed_at = ?, close_note = ?, updated_at = ? WHERE id = ?").run(nowIso, note, nowIso, d.id);
+  addDutyEvent(d.id, 'CLOSED', currentSeat(req), `FROM_${prev}`);
+  log(currentSeat(req), '值守销项', `duty_id=${d.id} 原状态:${prev}`);
+  res.json({ ok: true, id: d.id, duty_id: d.id, status: 'CLOSED', previous_status: prev });
+});
+
+/* 统一值守超时调度器：每次 tick 读库内状态（不依赖内存计时器，重启续跑）、逐条幂等；
+ * 任务级 ack_hours 贯通 T+2x/T+6x 升窗口（全局 4h/1h 仅缺省回退） */
+function runDutyTouch() {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const rows = db.prepare("SELECT * FROM duties WHERE status IN ('PENDING','OVERDUE','ESCALATED')").all();
+  let touched = 0;
+  for (const row of rows) {
+    const ackD = parseTimeMs(row.ack_deadline);
+    if (!ackD) continue;
+    const overdue = now - ackD;
+    if (overdue < 0) continue;
+    const ackH = Number(row.ack_hours) > 0 ? Number(row.ack_hours) : (row.priority === 'urgent' ? FR39.ack_hours_urgent : FR39.ack_hours_normal);
+    const windowMs = ackH * 3600 * 1000;
+    if (row.status === 'PENDING') {
+      const ch = db.prepare("UPDATE duties SET status = 'OVERDUE', updated_at = ? WHERE id = ? AND status = 'PENDING'").run(nowIso, row.id);
+      if (ch.changes > 0) {
+        addDutyEvent(row.id, 'OVERDUE', SYSTEM_SEAT, 'OVERDUE');
+        notifyDuty(row, '超时', `值守任务「${row.title}」已过回执时限（${ackH}h）未回执，责任人:${row.assignee_seat || row.assignee_role}`);
+        log(SYSTEM_SEAT, '值守超时', `duty_id=${row.id} 超回执时限`);
+        touched++;
+      }
+    }
+    const cur = db.prepare('SELECT * FROM duties WHERE id = ?').get(row.id);
+    if (cur.ack_retries < FR39.max_repush) {
+      const nextAt = cur.next_repush_at ? parseTimeMs(cur.next_repush_at) : ackD;
+      if (!nextAt || now >= nextAt) {
+        const retries = cur.ack_retries;
+        const gapMin = FR39.repush_minutes[Math.min(retries, FR39.repush_minutes.length - 1)];
+        const ch = db.prepare('UPDATE duties SET ack_retries = ack_retries + 1, next_repush_at = ?, updated_at = ? WHERE id = ? AND ack_retries = ?')
+          .run(new Date(now + gapMin * 60 * 1000).toISOString(), nowIso, cur.id, retries);
+        if (ch.changes > 0) {
+          addDutyEvent(cur.id, 'REPUSH', SYSTEM_SEAT, `tier=${retries + 1}`);
+          notifyDuty(cur, '重推', `值守任务「${cur.title}」第${retries + 1}次自动重推：${cur.assignee_seat || cur.assignee_role}，请提交含事实字段或受阻原因类别的有效回执`);
+          log(SYSTEM_SEAT, '值守重推', `duty_id=${cur.id} 第${retries + 1}次（下次间隔${gapMin}分钟）`);
+          touched++;
+        }
+      }
+    }
+    const cur2 = db.prepare('SELECT * FROM duties WHERE id = ?').get(row.id);
+    if (overdue >= windowMs * FR39.escalate_mult[0] && cur2.escalate_level < 1) {
+      const ch = db.prepare("UPDATE duties SET escalate_level = 1, status = 'ESCALATED', updated_at = ? WHERE id = ? AND escalate_level < 1").run(nowIso, cur2.id);
+      if (ch.changes > 0) {
+        addDutyEvent(cur2.id, 'ESCALATE', SYSTEM_SEAT, 'T+2x');
+        notifyDuty(cur2, '升级CEO', `值守任务「${cur2.title}」超回执阈值 ${FR39.escalate_mult[0]} 倍（T+${ackH * FR39.escalate_mult[0]}h）仍未回执，标红推 CEO 刘总管`);
+        log(SYSTEM_SEAT, '值守升级', `duty_id=${cur2.id} 升级刘总管(CEO) T+${ackH * FR39.escalate_mult[0]}h`);
+        touched++;
+      }
+    }
+    if (overdue >= windowMs * FR39.escalate_mult[1] && cur2.escalate_level < 2) {
+      const ch = db.prepare("UPDATE duties SET escalate_level = 2, status = 'ESCALATED', updated_at = ? WHERE id = ? AND escalate_level < 2").run(nowIso, cur2.id);
+      if (ch.changes > 0) {
+        addDutyEvent(cur2.id, 'ESCALATE', SYSTEM_SEAT, 'T+6x');
+        notifyDuty(cur2, '兜底', `值守任务「${cur2.title}」超回执阈值 ${FR39.escalate_mult[1]} 倍（T+${ackH * FR39.escalate_mult[1]}h）仍未回执，兜底找回董事长`);
+        log(SYSTEM_SEAT, '值守兜底', `duty_id=${cur2.id} 兜底找回董事长 T+${ackH * FR39.escalate_mult[1]}h`);
+        touched++;
+      }
+    }
+  }
+  return touched;
+}
 
 /* ---------- 审计（FR-32 基础） ---------- */
 app.get('/api/audit', requireAuth, requireRole('chairman', 'admin'), (req, res) => {
@@ -681,7 +1067,8 @@ function runDownwardTouch() {
   const post = db.prepare('INSERT INTO posts (lane, seat, body) VALUES (?,?,?)');
   for (const t of rows) {
     const cur = db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id);
-    const ackH = cur.priority === 'urgent' ? FR39.ack_hours_urgent : FR39.ack_hours_normal;
+    /* R6：升级窗口贯通任务级 ack_hours；全局 4h/1h 仅作缺省回退 */
+    const ackH = Number(cur.ack_hours) > 0 ? Number(cur.ack_hours) : (cur.priority === 'urgent' ? FR39.ack_hours_urgent : FR39.ack_hours_normal);
 
     /* 1) 未回执（待领 / ESCALATED 均属未回执）：重推 30/30/60 上限 3 次 → T+2×阈值推 CEO → T+6×阈值兜底找回董事长 */
     if ((cur.status === '待领' || cur.status === 'ESCALATED') && cur.ack_deadline) {
@@ -771,6 +1158,7 @@ function runDownwardTouch() {
       }
     }
   }
+  runDutyTouch();
   return touched;
 }
 
@@ -812,7 +1200,7 @@ app.get('/api/dashboard', requireAuth, requireRole('chairman', 'admin'), (req, r
 });
 
 /* ---------- 导出（FR-18：JSON / Markdown，不含密钥） ---------- */
-app.get('/api/export', requireAuth, (req, res) => {
+app.get('/api/export', requireAuth, requireKnownRole, (req, res) => {
   const fmt = req.query.format || 'json';
   const data = {
     seats: db.prepare('SELECT id, name, role, status FROM seats ORDER BY id').all(),
@@ -847,7 +1235,7 @@ app.post('/api/backup', requireAuth, requireRole('chairman', 'admin'), (req, res
 });
 
 /* ---------- 全文检索（FR-34 基础） ---------- */
-app.get('/api/search', requireAuth, (req, res) => {
+app.get('/api/search', requireAuth, requireKnownRole, (req, res) => {
   const q = (req.query.q || '').trim();
   if (!q) return res.json({ q, tasks: [], crs: [], posts: [], minutes: [] });
   const like = '%' + q + '%';
@@ -873,7 +1261,8 @@ app.use((err, req, res, next) => {
 });
 
 module.exports = {
-  app, db, runDownwardTouch, FR39, ackTriplet,
+  app, db, runDownwardTouch, runDutyTouch, FR39, ackTriplet,
+  assertNoSecrets, normalizeScanText, secretScanDetail, safeEqual, authorizeWrite,
   SYSTEM_SEAT, INITIAL_PASSWORD,
   hashPassword, verifyPassword, validateNewPassword,
   makeSeatKey, hashSeatKey, verifySeatKey
